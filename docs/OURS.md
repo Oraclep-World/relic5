@@ -195,10 +195,19 @@ After that every run is offline (`HF_HUB_OFFLINE=1` is set by `encode.py`).
 After each import (the hub must be up on `RELIC5_URL`; `relic5 embed` asks it which chunks have no vector):
 
 ```sh
-uv run relic5 embed --limit 100000          # only the missing chunks; a few hundred take about a minute (model load is ~10 s)
+# 1. the card must be free: the arra brain's bge-m3 (Ollama on Windows) must have unloaded
+/usr/lib/wsl/lib/nvidia-smi --query-gpu=memory.used,memory.total --format=csv   # plain `nvidia-smi` is not on PATH in WSL
+curl -s localhost:11434/api/ps                                                    # {"models":[]} = unloaded; else wait for its expires_at
+# 2. embed with batch 16 (see below why not the default 64)
+RELIC5_BATCH=16 uv run relic5 embed --limit 100000   # only the missing chunks; ~23 chunks/s after a ~10 s model load
 # it ships a shard to ~/relic5/vectors/<model@hash>/ and indexes in the background (RELIC5_EMBED_WAIT=1 to wait)
 uv run relic5 status | grep -A8 '"vectors"' # pending 0 = done
 ```
+
+Why `RELIC5_BATCH=16` (measured 27 Nov 2026, relic5#7): at the default batch 64 the card fills to 7.9 of 8.2 GB and Windows (WDDM)
+moves the overflow into shared system memory (~1.2 GB, seen with `Get-Counter '\GPU Adapter Memory(*)\Shared Usage'`), and the
+embed crawls at ~1.7 chunks/s (300 chunks in 174 s; 20 Nov: ~0.9/s). At batch 16 it peaked at 3.8 GB with no spill and ran
+3,945 chunks in 170 s = ~23 chunks/s.
 
 A `relic5 serve` that was already running keeps its old status/Map until it restarts or its caches expire (the Map is rebuilt in
 the background; it showed the previous generation for a minute). Restart it to see new vectors at once.
@@ -208,6 +217,6 @@ Semantic search through MCP (the hub embeds nothing; the client adds the query v
 with no "keyword hits" note. Without this shim, or with `relic5 mcp` on a machine without the `embed` extra, the hub falls back to words and says so.
 
 Measured on 18 Nov 2026 (RTX 4060 8 GB, WSL2, float32, batch 64, max_seq 2048, real chunks of 6 months of `main`):
-41,669 distinct chunks embedded in 1,979 s = **21 chunks/s** (one run, includes the ~10 s model load). Peak VRAM 7.9 GB of 8.2 GB, so
-embed while nothing else big is on the card. gb300's 1,411/s in the book is bf16 on a datacentre GPU: not comparable. If speed matters
+41,669 distinct chunks embedded in 1,979 s = **21 chunks/s** (one run, includes the ~10 s model load). Peak VRAM 7.9 GB of 8.2 GB, which is
+the card's limit, not headroom: with anything else on the card it spills and slows ~10x (27 Nov, above), so embed with batch 16. gb300's 1,411/s in the book is bf16 on a datacentre GPU: not comparable. If speed matters
 later: bf16 (not tried here; its vectors would need the parity probe against these), or a smaller max_seq.
