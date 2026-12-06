@@ -1,0 +1,35 @@
+#!/bin/sh
+# relic5-auto: the unattended update of our hub on main (Oraclep-World/relic5#9, Pleam 6 Dec 2026 08:10
+# "ศูนย์ค้นแชตเก่าอัปเดตเองทุก 30 นาที"). The steps of `relic5 import`, run one by one so each failure counts:
+#   lock -> relic-scan run -> relic-extract run -> relic5-push (private team filtered out) -> relic5 index --wait
+#   -> relic5 embed with RELIC5_BATCH=16 (relic5#7: batch 64 fills the 8 GB card and crawls).
+# Exit: 0 all steps ok · 75 another run holds the lock (nothing done) · else the number of failed steps.
+# The private team is read at run time from RELIC5_PRIVATE_TEAM (default: tinky-oracle/teams/private.yaml);
+# relic5-push refuses when it cannot be read, so private rows never go out because a file went missing.
+set -u
+APP=$(cd "$(dirname "$0")/.." && pwd -P)
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+export RELIC5_PRIVATE_TEAM="${RELIC5_PRIVATE_TEAM:-$HOME/ghq/github.com/Oraclep-World/tinky-oracle/teams/private.yaml}"
+LOCK="${RELIC5_AUTO_LOCK:-$HOME/.cache/relic5/auto.lock}"
+mkdir -p "$(dirname "$LOCK")"
+if [ -z "${RELIC5_AUTO_LOCKED:-}" ]; then
+  RELIC5_AUTO_LOCKED=1 exec flock -n -E 75 "$LOCK" "$0" "$@"
+fi
+ts() { date '+%F %T%z'; }
+fails=0
+step() {   # name, command...
+  n=$1; shift
+  t=$(date +%s)
+  "$@"; r=$?
+  echo "$(ts) step $n rc=$r $(( $(date +%s) - t ))s"
+  [ "$r" -eq 0 ] || fails=$((fails + 1))
+  return "$r"
+}
+echo "$(ts) relic5-auto start (private team: $RELIC5_PRIVATE_TEAM)"
+step scan sh -c 'relic-scan run </dev/null >/dev/null 2>&1' || { echo "scan failed: stop"; exit 1; }
+step extract relic-extract run </dev/null || { echo "extract failed: stop"; exit 1; }
+step push "$APP/bin/relic5-push" || { echo "push failed: stop (nothing indexed)"; exit 1; }
+step index relic5 index --wait
+step embed env RELIC5_BATCH=16 RELIC5_EMBED_WAIT=1 "$APP/.venv/bin/relic5" embed --limit 100000
+echo "$(ts) relic5-auto done fails=$fails"
+exit "$fails"
