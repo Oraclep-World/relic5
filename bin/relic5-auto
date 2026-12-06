@@ -26,7 +26,8 @@ step() {   # name, command...
   return "$r"
 }
 echo "$(ts) relic5-auto start (private team: $RELIC5_PRIVATE_TEAM)"
-step scan sh -c 'relic-scan run </dev/null >/dev/null 2>&1' || { echo "scan failed: stop"; exit 1; }
+SCANLOG="$HOME/relic5/logs/auto-scan.log"   # keep the scan's own words: a silent rc=101 at 08:30 6 Dec had no cause on record
+step scan sh -c 'relic-scan run </dev/null >"$1" 2>&1' scan "$SCANLOG" || { echo "scan failed: stop"; tail -20 "$SCANLOG"; exit 1; }
 step extract relic-extract run </dev/null || { echo "extract failed: stop"; exit 1; }
 step push "$APP/bin/relic5-push" || { echo "push failed: stop (nothing indexed)"; exit 1; }
 step index relic5 index --wait
