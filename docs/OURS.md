@@ -168,6 +168,12 @@ bin/relic5-restore-test          # rebuilds a scratch hub from the newest snapsh
 The hub indexes every house's transcripts. Keep it on `127.0.0.1` (or our tailnet later, in its own issue). Never bind
 `0.0.0.0` or a public address.
 
+Private team (relic5#9): `bin/relic5-push` keeps the repos of `RELIC5_PRIVATE_TEAM` (`members: [a, b]` → `<a>-oracle`)
+on this machine, and `relic5 index` drops their rows from the config layer, current and history (it keeps the list it
+last used in `index/_config/private.json`, so the service's own index keeps filtering). Both refuse when the team file is
+named but unreadable. **The Discord layer is unfiltered**: its rows are keyed by server/channel, not repo; no Discord
+backup is sent from `main` today — add a channel filter before one is.
+
 ## Meaning search (vectors) on the RTX 4060 (issue #4)
 
 Nat's path, his model: `sentence-transformers` + `unsloth/embeddinggemma-300m` (model@hash

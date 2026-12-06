@@ -32,7 +32,7 @@ nat's are two scopes: each loads only for its own account); a plugin skill drops
 edited copy is a second row, so both versions stay findable. Nothing is dropped: a section whose text no longer
 exists anywhere (edited, or its file removed) stays with current = false and the time it was last seen, so the
 table is the history of every rule's wording from the first push on. A file is current while some account's latest
-_files.json lists it.
+_files.json lists it. One exception (relic5#9): the rows of a private repo (private()) leave current and history both.
 
 Sections. A CLAUDE.md is a list of rules, one per "## " heading, most of them dated "(Nat, 2026-10-22)". Each section
 is its own row (the title is the heading, ts the heading's date when it has one, else the file's mtime), so a hit
@@ -231,13 +231,17 @@ def _iso(ts: datetime) -> tuple[str, str]:
     return ts.strftime("%Y-%m-%dT%H:%M:%S.000Z"), (ts + timedelta(hours=7)).strftime("%Y-%m-%dT%H:%M:%S.000+07:00")
 
 
-def rows(root: str, now: datetime | None = None) -> tuple[list[Json], list[Refused]]:
-    """(one row per section of every current file, folded; the files refused by gate 2)."""
+def rows(root: str, now: datetime | None = None, repos: set[str] | None = None) -> tuple[list[Json], list[Refused]]:
+    """(one row per section of every current file, folded; the files refused by gate 2). Files of the private repos
+    (private()) are skipped whole."""
     seen = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
     lists = listed(root)
+    repos = private(root) if repos is None else repos
     out: dict[str, Json] = {}
     refused: list[Refused] = []
     for f in files(root):
+        if is_private(f["rel"], repos):
+            continue   # relic5#9: a private repo's rules are not the fleet's to search
         want = lists.get((f["machine"], f["user"]))
         if want is not None and f["rel"] not in want:
             continue   # its account's latest push no longer has it: stays only as history
@@ -276,6 +280,62 @@ def rows(root: str, now: datetime | None = None) -> tuple[list[Json], list[Refus
 
 TABLE = ("_config", "sections.parquet")
 
+# Private repos (Oraclep-World/relic5#9): a team whose files never belong in the hub (ours: team private, mobi +
+# newhouse, Pleam's personal life). bin/relic5-push already keeps their files home; the index drops their rows from
+# current AND history too, so a file that was pushed before the filter existed, or arrives some other way, is not
+# served. Same settings as the push: RELIC5_PRIVATE = repo names, or RELIC5_PRIVATE_TEAM = a team yaml whose
+# `members: [a, b]` line names houses, each house = repo <name>-oracle. A team file named but unreadable or empty
+# refuses the build (fail closed). The list last used is kept in index/_config/private.json, so a build run without
+# the settings (the hub service's own 2-minute index) keeps filtering with it instead of letting rows back in.
+_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def private_env() -> set[str] | None:
+    """The private repo names from the environment; None when neither setting is given. Raises SystemExit (refuse)
+    when a named team file cannot be read or names no members."""
+    names = os.environ.get("RELIC5_PRIVATE", "").split()
+    team = os.environ.get("RELIC5_PRIVATE_TEAM", "")
+    if not names and team:
+        try:
+            with open(team) as f:
+                text = f.read()
+        except OSError as ex:
+            raise SystemExit(f"refuse: cannot read private team {team} ({ex.strerror})")
+        m = re.search(r"(?m)^members:\s*\[(.*)\]", text)
+        names = [x.strip() + "-oracle" for x in (m.group(1).split(",") if m else []) if x.strip()]
+        if not names:
+            raise SystemExit(f"refuse: no members: [...] line in {team}")
+    if not names:
+        return None
+    bad = [n for n in names if not _NAME.match(n)]
+    if bad:
+        raise SystemExit(f"refuse: bad private repo name {bad[0]!r}")
+    return set(names)
+
+
+def private(root: str) -> set[str]:
+    """The private repos this build filters: the environment's list (kept for the next build), else the kept one."""
+    p = os.path.join(root, "index", TABLE[0], "private.json")
+    env = private_env()
+    if env is not None:
+        if not rfs.exists(p) or set(rfs.read_json(p).get("repos") or []) != env:
+            rfs.makedirs(os.path.dirname(p))
+            rfs.write_json(p, {"repos": sorted(env)})
+        return env
+    try:
+        return set(rfs.read_json(p).get("repos") or []) if rfs.exists(p) else set()
+    except (ValueError, AttributeError):
+        raise SystemExit(f"refuse: cannot read {p}")
+
+
+def is_private(where: str, repos: set[str]) -> bool:
+    """True when any folder in a path (a pushed rel, a scope, "user@machine:rel") is a private repo's name."""
+    return bool(repos) and any(c in repos for c in re.split(r"[/:]", where))
+
+
+def _row_private(r: Json, repos: set[str]) -> bool:
+    return any(is_private(str(x or ""), repos) for x in [r.get("scope"), r.get("path"), r.get("sid"), *(r.get("paths") or [])])
+
 
 def sig(root: str) -> list[list[str | int]]:
     s: list[list[str | int]] = []
@@ -288,6 +348,9 @@ def sig(root: str) -> list[list[str | int]]:
             s.append([f"{m}/{u}/_files.json", len(names) if names is not None else -1, 0])
         if s:
             s.append(["push refused", len(push_refused(root)), 0])
+    repos = private(root)
+    if s and repos:   # a house joining the private team rebuilds the table (and drops its rows from history)
+        s.append(["private " + ",".join(sorted(repos)), len(repos), 0])
     return s
 
 
@@ -302,10 +365,12 @@ def build(root: str, now: datetime | None = None) -> str | None:
         return None
     if rfs.exists(p) and rfs.exists(sp) and rfs.read_json(sp) == s:
         return p
-    new, refused = rows(root, now)
+    repos = private(root)
+    new, refused = rows(root, now, repos)
+    pushed_refused = [r for r in push_refused(root) if not is_private(r["rel"], repos)]
     if not new and not rfs.exists(p):   # nothing indexable yet (every file refused): no empty table for DuckDB to
         rfs.makedirs(d)                  # trip on, but the refusals are still recorded for status
-        rfs.write_json(rp, refused + push_refused(root), indent=1)
+        rfs.write_json(rp, refused + pushed_refused, indent=1)
         rfs.write_json(sp, s)
         return None
     if rfs.exists(p):
@@ -315,11 +380,13 @@ def build(root: str, now: datetime | None = None) -> str | None:
             if o:
                 r["first_seen"] = o["first_seen"]
         for o in old.values():
+            if _row_private(o, repos):
+                continue   # relic5#9: the one exception to "nothing is dropped": a private repo's rows leave history too
             if o["current"]:
                 o["current"] = False   # last_seen stays: the last build that still found it
             new.append(o)
     rfs.write_parquet(pa.Table.from_pylist(sorted(new, key=lambda r: (r["scope"], r["section"], r["ts"]))), p)
-    rfs.write_json(rp, refused + push_refused(root), indent=1)
+    rfs.write_json(rp, refused + pushed_refused, indent=1)
     rfs.write_json(sp, s)
     return p
 

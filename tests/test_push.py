@@ -232,3 +232,21 @@ def test_private_team_never_leaves_the_machine(env, tmp_path):
     assert push(dict(e, RELIC5_PRIVATE_TEAM=str(tmp_path / "gone.yaml"))).returncode == 2
     team.write_text("name: private\n")
     assert push(e).returncode == 2
+
+
+def test_member_added_later_is_refiltered(env, tmp_path):
+    """ferris on relic5#9: a house that joins the private team later must be filtered out of months already staged
+    (the stage cache keyed only on the source's size + mtime, so those months went out unfiltered)."""
+    import pyarrow as pa, pyarrow.parquet as pq
+    src, hub, e = env
+    pq.write_table(pa.table({"sid": ["a", "b"], "cat": ["oraclep-world-mobi-oracle", "oraclep-world-tinky-oracle"],
+                             "text": ["SECRET", "ok"]}), src / "text/2026-10.parquet")
+    (src / "tools/2026-10.parquet").unlink()
+    team = tmp_path / "private.yaml"
+    team.write_text("members: [newhouse]\n")
+    e = dict(e, HOME=str(tmp_path / "me"), RELIC5_PRIVATE_TEAM=str(team), RELIC5_CONFIG="0",
+             RELIC5_SCAN=str(tmp_path / "noscan"), RELIC5_PRIVATE_STAGE=str(tmp_path / "stage"))
+    assert push(e).returncode == 0
+    team.write_text("members: [mobi, newhouse]\n")
+    assert push(e).returncode == 0
+    assert pq.read_table(hub / "relic5/parts/m5/text/2026-10.parquet").column("text").to_pylist() == ["ok"]

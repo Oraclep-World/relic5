@@ -139,18 +139,28 @@ def private_rows(t):
         m = x if m is None else pc.or_(m, x)
     return m
 
+PSIG = "private=" + ",".join(sorted(set(private)))
+
 def filt(a, b):
+    # The stage copy is reused while its .src sig matches: the source's size + mtime AND the private list it was
+    # filtered with (ferris on relic5#9: a house that joins the team later must be dropped from old months too).
     st = os.stat(a)
-    sig = f"{st.st_size} {st.st_mtime_ns}"
+    src_sig = f"{st.st_size} {st.st_mtime_ns}"
+    sig = f"{src_sig} {PSIG}"
     sigp = os.path.join(os.path.dirname(b), "." + os.path.basename(b) + ".src")
-    if os.path.exists(b) and open(sigp).read() == sig if os.path.exists(sigp) else False:
+    old = open(sigp).read() if os.path.exists(sigp) else None
+    if os.path.exists(b) and old == sig:
         return 0
     t = pq.read_table(a)
     m = private_rows(t)
     n = pc.sum(m).as_py() or 0
     os.makedirs(os.path.dirname(b), exist_ok=True)
     pq.write_table(t.filter(pc.invert(m)), b + ".tmp")
-    os.utime(b + ".tmp", ns=(st.st_atime_ns, st.st_mtime_ns))
+    # the stage copy carries the source's mtime, so an unchanged month is skipped by rsync. When only the private list
+    # changed, the source's mtime is unchanged too: keep the write time instead, so rsync sends the new copy even if
+    # its size happens to match the old one.
+    if not (old and " private=" in old and old.split(" private=")[0] == src_sig):
+        os.utime(b + ".tmp", ns=(st.st_atime_ns, st.st_mtime_ns))
     os.replace(b + ".tmp", b)
     open(sigp, "w").write(sig)
     return n
