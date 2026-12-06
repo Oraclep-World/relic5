@@ -204,3 +204,31 @@ def test_an_unknown_machine_name_is_refused_unless_new_on_purpose(env, tmp_path)
     assert push(e | {"RELIC5_NEW_MACHINE": "1"}).returncode == 0 and (hub / "relic5/parts/mba/text").is_dir()
     r = push(e)                                         # known now: pushes without the flag
     assert r.returncode == 0, r.stderr
+
+
+def test_private_team_never_leaves_the_machine(env, tmp_path):
+    """relic5#9: rows, memory notes and git logs of a private team's repos are filtered out before they are sent."""
+    import pyarrow as pa, pyarrow.parquet as pq
+    src, hub, e = env
+    pq.write_table(pa.table({"sid": ["a", "b", "c"], "cat": ["oraclep-world-mobi-oracle", "oraclep-world-tinky-oracle", None],
+                             "text": ["SECRET", "ok", "ok2"]}), src / "text/2026-10.parquet")
+    (src / "tools/2026-10.parquet").unlink()
+    home = tmp_path / "me"
+    for proj, text in (("-home-x-Oraclep-World-mobi-oracle", "SECRET"), ("-home-x-Oraclep-World-tinky-oracle", "fine")):
+        d = home / ".claude/projects" / proj / "memory"
+        d.mkdir(parents=True)
+        (d / "note.md").write_text(text)
+    team = tmp_path / "private.yaml"
+    team.write_text("name: private\nmembers: [mobi, newhouse]\n")
+    e = dict(e, HOME=str(home), RELIC5_PRIVATE_TEAM=str(team), RELIC5_CONFIG="0", RELIC5_SCAN=str(tmp_path / "noscan"))
+    r = push(e)
+    assert r.returncode == 0, r.stderr
+    assert "private: mobi-oracle newhouse-oracle (rows dropped this push: 1)" in r.stdout
+    base = hub / "relic5/parts/m5"
+    assert pq.read_table(base / "text/2026-10.parquet").column("text").to_pylist() == ["ok", "ok2"]
+    assert (base / "memory/claude/-home-x-Oraclep-World-tinky-oracle/memory/note.md").exists()
+    assert not list((base / "memory").rglob("*mobi-oracle*"))
+    # a named team file that cannot be read refuses the whole push (fail closed)
+    assert push(dict(e, RELIC5_PRIVATE_TEAM=str(tmp_path / "gone.yaml"))).returncode == 2
+    team.write_text("name: private\n")
+    assert push(e).returncode == 2
