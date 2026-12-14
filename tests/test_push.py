@@ -25,7 +25,8 @@ def env(tmp_path):
     (fb / "ssh").chmod(0o755)
     e = dict(os.environ, PATH=f"{fb}:{os.environ['PATH']}", FAKE_HUB_HOME=str(hub), RELIC5_SRC=str(src),
              RELIC5_HUB="hub", RELIC5_MACHINE="m5", RELIC5_GIT="0",
-             RELIC5_NEW_MACHINE="1", RELIC5_MACHINE_FILE=str(tmp_path / "no-name-file"))   # never walk this machine's real ghq tree
+             RELIC5_NEW_MACHINE="1", RELIC5_MACHINE_FILE=str(tmp_path / "no-name-file"),
+             RELIC5_EXCLUDE_SESSIONS_FILE=str(tmp_path / "no-exclude-file"))   # never read the real exclude list   # never walk this machine's real ghq tree
     return src, hub, e
 
 
@@ -250,3 +251,45 @@ def test_member_added_later_is_refiltered(env, tmp_path):
     team.write_text("members: [mobi, newhouse]\n")
     assert push(e).returncode == 0
     assert pq.read_table(hub / "relic5/parts/m5/text/2026-10.parquet").column("text").to_pylist() == ["ok"]
+
+
+def test_excluded_session_never_leaves_the_machine(env, tmp_path):
+    """relic5#12: a session listed in the exclude file is dropped from every stream part and meta/sessions.parquet,
+    with or without a private team; a bad file refuses the push; the stage cache follows the list."""
+    import pyarrow as pa, pyarrow.parquet as pq
+    src, hub, e = env
+    bad, good = "11111111-2222-3333-4444-555555555555", "99999999-8888-7777-6666-555555555555"
+    tbl = pa.table({"sid": [bad, good, good], "cat": ["x-a", "x-b-oracle", "x-b-oracle"], "text": ["s1", "k1", "k2"]})
+    pq.write_table(tbl, src / "text/2026-10.parquet")
+    (src / "tools/2026-10.parquet").unlink()
+    scan = tmp_path / "scan"
+    (scan / "meta").mkdir(parents=True)
+    pq.write_table(pa.table({"sid": [bad, good], "cat": ["x-a", "x-b-oracle"]}), scan / "meta/sessions.parquet")
+    ex = tmp_path / "ex.txt"
+    ex.write_text(f"# synthetic\n\n{bad}  # trailing note\n")
+    e = dict(e, HOME=str(tmp_path / "me"), RELIC5_CONFIG="0", RELIC5_SCAN=str(scan), RELIC5_EXCLUDE_SESSIONS_FILE=str(ex),
+             RELIC5_PRIVATE_STAGE=str(tmp_path / "stage"))
+    r = push(e)
+    assert r.returncode == 0, r.stderr
+    base = hub / "relic5/parts/m5"
+    assert pq.read_table(base / "text/2026-10.parquet").column("text").to_pylist() == ["k1", "k2"]
+    assert pq.read_table(base / "meta/sessions.parquet").column("sid").to_pylist() == [good]
+    # combined with a private team: either condition drops the row
+    team = tmp_path / "private.yaml"
+    team.write_text("members: [b]\n")
+    r = push(dict(e, RELIC5_PRIVATE_TEAM=str(team)))
+    assert r.returncode == 0, r.stderr
+    assert pq.read_table(base / "text/2026-10.parquet").column("text").to_pylist() == []
+    # list shrinks -> cached stage is rebuilt (the exclude list is part of the signature)
+    ex.write_text("# nobody\n")
+    assert push(e).returncode == 0
+    assert pq.read_table(base / "text/2026-10.parquet").column("text").to_pylist() == ["s1", "k1", "k2"]
+    # missing file = no exclusions; present but invalid or unreadable = refuse
+    assert push(dict(e, RELIC5_EXCLUDE_SESSIONS_FILE=str(tmp_path / "nope.txt"))).returncode == 0
+    ex.write_text("not-a-uuid\n")
+    assert push(e).returncode == 2
+    ex.write_text(bad + "\n")
+    ex.chmod(0)
+    if os.geteuid() != 0:
+        assert push(e).returncode == 2
+    ex.chmod(0o644)
