@@ -25,7 +25,8 @@ def env(tmp_path):
     (fb / "ssh").chmod(0o755)
     e = dict(os.environ, PATH=f"{fb}:{os.environ['PATH']}", FAKE_HUB_HOME=str(hub), RELIC5_SRC=str(src),
              RELIC5_HUB="hub", RELIC5_MACHINE="m5", RELIC5_GIT="0",
-             RELIC5_NEW_MACHINE="1", RELIC5_MACHINE_FILE=str(tmp_path / "no-name-file"))   # never walk this machine's real ghq tree
+             RELIC5_NEW_MACHINE="1", RELIC5_MACHINE_FILE=str(tmp_path / "no-name-file"),
+             RELIC5_EXCLUDE_SESSIONS_FILE=str(tmp_path / "no-exclude-file"))   # never read the real exclude list   # never walk this machine's real ghq tree
     return src, hub, e
 
 
