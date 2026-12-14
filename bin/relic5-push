@@ -60,6 +60,20 @@ if [ -z "$PRIVATE" ] && [ -n "${RELIC5_PRIVATE_TEAM:-}" ]; then
   [ -n "$PRIVATE" ] || { echo "refuse: no members: [...] line in $RELIC5_PRIVATE_TEAM" >&2; exit 2; }
 fi
 for p in $PRIVATE; do case "$p" in *[!A-Za-z0-9_.-]*) echo "bad private repo name: '$p'" >&2; exit 2;; esac; done
+# Per-session exclude list (relic5#12): one uuid per line, '#' comments + blank lines ok. Missing file = no exclusions;
+# present but unreadable or holding a non-uuid = refuse (fail closed). Rows with that sid are dropped like private rows.
+EXFILE="${RELIC5_EXCLUDE_SESSIONS_FILE:-$HOME/.config/relic5/exclude-sessions.txt}"
+EXCLUDE=""
+if [ -e "$EXFILE" ]; then
+  [ -r "$EXFILE" ] && [ -f "$EXFILE" ] || { echo "refuse: cannot read exclude-sessions file $EXFILE" >&2; exit 2; }
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=$(printf '%s' "$line" | sed 's/#.*//; s/^[[:space:]]*//; s/[[:space:]]*$//')
+    [ -n "$line" ] || continue
+    printf '%s' "$line" | grep -Eqi '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' || { echo "refuse: bad uuid in $EXFILE (line not a uuid)" >&2; exit 2; }
+    EXCLUDE="$EXCLUDE $(printf '%s' "$line" | tr 'A-F' 'a-f')"
+  done < "$EXFILE"
+  EXCLUDE=$(echo $EXCLUDE)
+fi
 PSTAGE="${RELIC5_PRIVATE_STAGE:-$HOME/.cache/relic5/push-filtered}"
 
 case "$MACHINE" in *[!a-z0-9-]*|"") echo "bad machine name: '$MACHINE'" >&2; exit 2;; esac
@@ -119,18 +133,23 @@ sent_total=0
 SCAN="${RELIC5_SCAN:-$HOME/.relic-scan}/meta"
 # With private repos: filtered copies of every stream part and of meta/sessions.parquet + vaults.json go to $PSTAGE
 # (rewritten only when the source changed, with the source's mtime), and those are sent instead of the originals.
-if [ -n "$PRIVATE" ]; then
+if [ -n "$PRIVATE" ] || [ -n "$EXCLUDE" ]; then
   PY="${RELIC5_PY:-$(dirname "$0")/../.venv/bin/python}"; [ -x "$PY" ] || PY=python3
-  "$PY" - "$SRC" "$SCAN" "$PSTAGE" "$STREAMS" "$PRIVATE" <<'PY' || { echo "refuse: private filter failed" >&2; exit 1; }
+  "$PY" - "$SRC" "$SCAN" "$PSTAGE" "$STREAMS" "$PRIVATE" "$EXCLUDE" <<'PY' || { echo "refuse: private filter failed" >&2; exit 1; }
 import json, os, sys
 import pyarrow as pa, pyarrow.compute as pc, pyarrow.parquet as pq
 src, scan, stage, streams, private = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].split(), sys.argv[5].split()
+excluded = sys.argv[6].split()
 
 def private_rows(t):
+    m = None
+    if excluded and "sid" in t.schema.names:
+        m = pc.is_in(pc.fill_null(t["sid"].cast(pa.string()), ""), value_set=pa.array(excluded, pa.string()))
+    if not private:
+        return m if m is not None else pa.array([False] * t.num_rows)
     if "cat" not in t.schema.names:
         raise SystemExit(f"no cat column: cannot filter private rows")
     cat = pc.fill_null(t["cat"].cast(pa.string()), "")
-    m = None
     for p in private:
         x = pc.or_(pc.equal(cat, p), pc.ends_with(cat, "-" + p))
         if "cwd" in t.schema.names:
@@ -139,7 +158,7 @@ def private_rows(t):
         m = x if m is None else pc.or_(m, x)
     return m
 
-PSIG = "private=" + ",".join(sorted(set(private)))
+PSIG = "private=" + ",".join(sorted(set(private))) + " exclude=" + ",".join(sorted(set(excluded)))
 
 def filt(a, b):
     # The stage copy is reused while its .src sig matches: the source's size + mtime AND the private list it was
@@ -185,12 +204,12 @@ if os.path.isfile(v):
     json.dump(j, open(os.path.join(stage, "meta", "vaults.json.tmp"), "w"))
     st = os.stat(v); os.utime(os.path.join(stage, "meta", "vaults.json.tmp"), ns=(st.st_atime_ns, st.st_mtime_ns))
     os.replace(os.path.join(stage, "meta", "vaults.json.tmp"), os.path.join(stage, "meta", "vaults.json"))
-print(f"private: {' '.join(private)} (rows dropped this push: {dropped})")
+print(f"private: {' '.join(private)}" + (f" excluded-sessions: {len(excluded)}" if excluded else "") + f" (rows dropped this push: {dropped})")
 PY
 fi
 for s in $STREAMS; do
   [ -d "$SRC/$s" ] || continue
-  from="$SRC/$s"; [ -n "$PRIVATE" ] && from="$PSTAGE/$s"
+  from="$SRC/$s"; [ -n "$PRIVATE$EXCLUDE" ] && from="$PSTAGE/$s"
   # --stats is parsed into one line per stream: files sent, bytes sent.
   out=$(rsync -a $DRY --timeout=120 --stats --exclude='.*' "$from/" "$R$target/$s/" 2>&1) || { echo "$out" >&2; rc=1; continue; }
   report "$s" "$out"
@@ -199,7 +218,7 @@ done
 # Plus months.json, relic-scan's per-month manifest (rows, first/max ts, keys, late rows; relic4-scan PR #35).
 # Plus vaults.json, what each ψ note's "vault:<id>" means (oracle name, path: relic5 vaults.py).
 META=$(for f in sessions.parquet months.json vaults.json; do
-  if [ -n "$PRIVATE" ] && [ "$f" != months.json ]; then [ -f "$PSTAGE/meta/$f" ] && printf '%s ' "$PSTAGE/meta/$f"
+  if [ -n "$PRIVATE$EXCLUDE" ] && [ "$f" != months.json ]; then [ -f "$PSTAGE/meta/$f" ] && printf '%s ' "$PSTAGE/meta/$f"
   else [ -f "$SCAN/$f" ] && printf '%s ' "$SCAN/$f"; fi; done)
 if [ -n "$META" ] && on_hub "mkdir -p '$target/meta'"; then   # openrsync (macOS) has no --mkpath
   out=$(rsync -a $DRY --timeout=120 --stats $META "$R$target/meta/" 2>&1) || { echo "$out" >&2; rc=1; }
