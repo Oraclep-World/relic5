@@ -524,3 +524,29 @@ def test_a_mark_that_cannot_be_looked_for_refuses(env, tmp_path):
     shut.chmod(0o700)
     assert r.returncode == 2 and "cannot look into" in r.stderr
     assert not (hub / "relic5/parts/m5/text/2026-10.parquet").exists()
+
+
+@pytest.mark.parametrize("name", ["ROWS", "SESSIONS"])
+def test_a_list_that_is_away_for_a_moment_is_not_an_emptied_one(env, tmp_path, name):
+    """An editor may move the old file aside and write the new one: away when it is read, back right after."""
+    import shutil
+    import pyarrow as pa, pyarrow.parquet as pq
+    src, hub, e = env
+    a, b, k = "11111111-2222-3333-4444-555555555555", "99999999-8888-7777-6666-555555555555", "a1" * 16
+    (src / "tools/2026-10.parquet").unlink()
+    pq.write_table(pa.table({"sid": [a, b], "msgkey": [k, "b2" * 16], "cat": ["x", "x"], "text": ["bad", "keep"]}), src / "text/2026-10.parquet")
+    ex, aside = tmp_path / "list.txt", tmp_path / "aside"
+    ex.write_text((f"{a} {k}" if name == "ROWS" else a) + "\n")
+    e = dict(e, HOME=str(tmp_path / "me"), RELIC5_CONFIG="0", RELIC5_SCAN=str(tmp_path / "scan"), **{f"RELIC5_EXCLUDE_{name}_FILE": str(ex)})
+    part = hub / "relic5/parts/m5/text/2026-10.parquet"
+    assert push(e).returncode == 0
+    ex.rename(aside)
+    fake = tmp_path / "fakebin/tr"                           # the first tool that runs after both lists were read
+    fake.write_text(f"#!/bin/sh\n[ \"$1\" = ' \\n' ] && mv '{aside}' '{ex}' 2>/dev/null\nexec {shutil.which('tr')} \"$@\"\n")
+    fake.chmod(0o755)
+    r = push(e)
+    assert ex.exists() and not aside.exists()                 # it really came back during the push
+    assert r.returncode == 2 and "is gone" in r.stderr, r.stderr
+    assert pq.read_table(part).column("text").to_pylist() == ["keep"]
+    assert push(e).returncode == 0                            # the next push is a good one again
+    assert pq.read_table(part).column("text").to_pylist() == ["keep"]

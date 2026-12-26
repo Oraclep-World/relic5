@@ -79,7 +79,7 @@ can_look() {
 # read_list <name> <file> <pattern of a line> <a line in words>: the clean lines, or why not (then the push ends)
 read_list() {
   can_look "$(dirname "$2")" "$1 file" || return 2
-  [ -e "$2" ] || [ -L "$2" ] || return 0   # a dead link is a list that cannot be read, not "no list"
+  [ -e "$2" ] || [ -L "$2" ] || return 3   # no list. A dead link is a list that cannot be read, not "no list"
   # 0 bytes is what a full disk leaves of a file: nothing listed = a file with one comment line
   [ -r "$2" ] && [ -f "$2" ] && [ -s "$2" ] || { echo "refuse: $1 file $2 is empty or cannot be read (nothing to leave out = one comment line)" >&2; return 2; }
   # read drops NUL bytes without a word, and a crash can leave a file full of them
@@ -93,22 +93,25 @@ read_list() {
     printf '%s\n' "$line"
   done < "$2"
 }
-EXCLUDE=$(read_list exclude-sessions "$EXFILE" "$UUID" "<session uuid>") || exit 2
-EXROWS=$(read_list exclude-rows "$ROWFILE" "$UUID [0-9a-f]{32}" "<session uuid> <msgkey>") || exit 2
+# 3 = no file when it was read: keep_mark goes by that, not by a second look (the file may be back by then)
+EXSEEN=0; EXCLUDE=$(read_list exclude-sessions "$EXFILE" "$UUID" "<session uuid>") || EXSEEN=$?
+[ "$EXSEEN" = 0 ] || [ "$EXSEEN" = 3 ] || exit 2
+ROWSEEN=0; EXROWS=$(read_list exclude-rows "$ROWFILE" "$UUID [0-9a-f]{32}" "<session uuid> <msgkey>") || ROWSEEN=$?
+[ "$ROWSEEN" = 0 ] || [ "$ROWSEEN" = 3 ] || exit 2
 EXCLUDE=$(echo $EXCLUDE); EXROWS=$(printf '%s' "$EXROWS" | tr ' \n' ': ')
 FILTER="$PRIVATE$EXCLUDE$EXROWS"   # not empty = send the filtered copies
 PSTAGE="${RELIC5_PRIVATE_STAGE:-$HOME/.cache/relic5/push-filtered}"
 # A list that was there and is gone is not "nothing listed": refuse. To take the last line off, leave one comment line.
-# keep_mark <name> <file> <what it lists> <mark>
+# keep_mark <name> <file> <what it lists> <mark> <0 = the file was read, 3 = it was not there>
 keep_mark() {
   can_look "$PSTAGE" "mark of the $1 file" || return 2
   if [ -n "$3" ]; then { mkdir -p "$PSTAGE" && : > "$PSTAGE/$4"; } || { echo "refuse: cannot write in $PSTAGE" >&2; return 2; }
-  elif [ -e "$2" ]; then [ -n "$DRY" ] || rm -f "$PSTAGE/$4" || :   # a dry run never takes the mark away (it may set it)
+  elif [ "$5" = 0 ]; then [ -n "$DRY" ] || rm -f "$PSTAGE/$4" || :   # a dry run never takes the mark away (it may set it)
   elif [ -e "$PSTAGE/$4" ]; then echo "refuse: the $1 file $2 is gone, the last push had one (nothing to leave out any more = a file with one comment line)" >&2; return 2
   fi
 }
-keep_mark exclude-sessions "$EXFILE" "$EXCLUDE" .had-sessions || exit 2
-keep_mark exclude-rows "$ROWFILE" "$EXROWS" .had-rows || exit 2
+keep_mark exclude-sessions "$EXFILE" "$EXCLUDE" .had-sessions "$EXSEEN" || exit 2
+keep_mark exclude-rows "$ROWFILE" "$EXROWS" .had-rows "$ROWSEEN" || exit 2
 
 case "$MACHINE" in *[!a-z0-9-]*|"") echo "bad machine name: '$MACHINE'" >&2; exit 2;; esac
 [ -d "$SRC" ] || { echo "no $SRC" >&2; exit 2; }
