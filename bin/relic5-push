@@ -585,44 +585,55 @@ if [ "${RELIC5_GIT:-1}" != 0 ] && command -v ghq >/dev/null 2>&1; then
   mkdir -p "$GITC"
   # GNU first: on Linux `stat -f` is filesystem info and exits 0, so BSD-first fed that into $(( )) (white, 2026-10-24 20:09)
   age=$(( $(date +%s) - $(stat -c %Y "$GITC/.stamp" 2>/dev/null || stat -f %m "$GITC/.stamp" 2>/dev/null || echo 0) ))
-  if [ "$age" -ge "${RELIC5_GIT_EVERY:-3600}" ]; then
-    groot=$(ghq root)
-    set -f   # a name that keeps nothing home is most likely a slip
-    for p in ${RELIC5_GIT_SKIP:-}; do
-      ghq list -p | while IFS= read -r repo; do case "${repo##*/}" in $p) echo hit; break;; esac; done | grep -q hit ||
-        echo "warning: RELIC5_GIT_SKIP: no repo here is called '$p' (capitals count)" >&2
+  groot=$(ghq root); due=""; [ "$age" -ge "${RELIC5_GIT_EVERY:-3600}" ] && due=1
+  # Asked for every folder before each send: may its log go? What goes is a list, so a log left from an older push, of a
+  # folder that is gone or was renamed, stays where it is.
+  : > "$GITC/.names"; : > "$GITC/.send"
+  ghq list -p | while IFS= read -r repo; do
+    rel=${repo#"$groot"/}
+    case "$rel" in _*|.*) continue;; esac   # _archive/, .rescue-husks-*/: copies of repos listed again under their host
+    # always <host>/<org>/<repo>: mba's ghq root is ~/Code/github.com, so its list has no host
+    case "$rel" in *.*/*/*) ;; */*) case "$groot" in */*.*) rel="${groot##*/}/$rel";; esac;; esac
+    # The folder's name is not enough: git log --all in a worktree is the whole log of the repo it belongs to, and a clone
+    # may lie under any name. So three names count: the folder's, the repo's that git names, the one of its origin.
+    real=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && [ -n "$real" ] ||
+      { echo "git log of $rel stays home: git cannot say which repo it belongs to" >&2; continue; }
+    case "${real##*/}" in .*) real=${real%/*};; esac; real=${real##*/}
+    url=$(git -C "$repo" config --get remote.origin.url 2>/dev/null); url=${url%/}; url=${url##*[/:]}
+    stay=""
+    for n in "${rel##*/}" "${real%.git}" "${url%.git}"; do
+      [ -n "$n" ] || continue
+      printf '%s\n' "$n" >> "$GITC/.names"
+      case " $PRIVATE " in *" $n "*) stay=1;; esac
+      git_skip "$n" && stay=1
     done
-    set +f
-    ghq list -p | while IFS= read -r repo; do
-      rel=${repo#"$groot"/}
-      case " $PRIVATE " in *" ${rel##*/} "*) continue;; esac   # a private repo: its log stays home
-      git_skip "${rel##*/}" && continue
-      case "$rel" in _*|.*) continue;; esac   # _archive/, .rescue-husks-*/: copies of repos listed again under their host
-      # always <host>/<org>/<repo>: mba's ghq root is ~/Code/github.com, so its list has no host
-      case "$rel" in *.*/*/*) ;; */*) case "$groot" in */*.*) rel="${groot##*/}/$rel";; esac;; esac
-      out="$GITC/$rel.log"
-      # a worktree under another name: its log is the whole log of the repo it belongs to. A copy an older push read goes too
-      real=$(git -C "$repo" rev-parse --git-common-dir 2>/dev/null); real=${real%/.git}; real=${real##*/}
-      priv=; case " $PRIVATE " in *" $real "*) priv=1;; esac; git_skip "$real" && priv=1
-      [ -z "$priv" ] || { rm -f "$out" "$out.refs"; continue; }
+    [ -z "$stay" ] || continue
+    out="$GITC/$rel.log"
+    if [ -n "$due" ]; then
       refs=$(git -C "$repo" for-each-ref --format='%(objectname)' 2>/dev/null | cksum)
-      [ -f "$out" ] && [ "$(cat "$out.refs" 2>/dev/null)" = "$refs" ] && continue
-      mkdir -p "$(dirname "$out")"
-      if git -C "$repo" log --all --no-merges --format='%H%x1f%aI%x1f%cI%x1f%an%x1f%ae%x1f%s%x1f%b%x1e' > "$out.tmp" 2>/dev/null; then
-        mv "$out.tmp" "$out" && printf '%s\n' "$refs" > "$out.refs"
-      else
-        rm -f "$out.tmp"   # no commits yet, or not a repo
+      if [ ! -f "$out" ] || [ "$(cat "$out.refs" 2>/dev/null)" != "$refs" ]; then
+        mkdir -p "$(dirname "$out")"
+        if git -C "$repo" log --all --no-merges --format='%H%x1f%aI%x1f%cI%x1f%an%x1f%ae%x1f%s%x1f%b%x1e' > "$out.tmp" 2>/dev/null; then
+          mv "$out.tmp" "$out" && printf '%s\n' "$refs" > "$out.refs"
+        else
+          rm -f "$out.tmp"   # no commits yet, or not a repo
+        fi
       fi
-    done
-    touch "$GITC/.stamp"
-  fi
-  set -f; GEXCL=""; for p in $PRIVATE $GSKIP; do GEXCL="$GEXCL --exclude=$p.log"; done   # also a log read before
+    fi
+    [ ! -f "$out" ] || printf '/%s.log\n' "$rel" >> "$GITC/.send"
+  done
+  [ -z "$due" ] || touch "$GITC/.stamp"
+  set -f   # a name that keeps nothing home is most likely a slip
+  for p in ${RELIC5_GIT_SKIP:-}; do
+    while IFS= read -r n; do case "$n" in $p) continue 2;; esac; done < "$GITC/.names"
+    echo "warning: RELIC5_GIT_SKIP: no repo here is called '$p' (capitals count)" >&2
+  done
+  set +f
   if [ -n "$DRY" ] || on_hub "mkdir -p '$target/git'"; then
-    out=$(rsync -a $DRY --timeout=120 --stats --exclude='.*' --exclude='*.refs' --exclude='*.tmp' $GEXCL "$GITC/" "$R$target/git/" 2>&1) \
+    out=$(rsync -a $DRY --timeout=120 --stats --prune-empty-dirs --exclude='.*' --include='*/' --include-from="$GITC/.send" --exclude='*' "$GITC/" "$R$target/git/" 2>&1) \
       || { echo "$out" >&2; rc=1; }
     report git "$out"
   fi
-  set +f
 fi
 # Discord backups, text only (relic5 discord.py makes them the "discord" layer, kept off the public MCP): the servers
 # neo's ~/.maw/atlas-blobs/manifest.json marks verified, one ~/.cache/relic5/discord/<guild>.jsonl.gz each
