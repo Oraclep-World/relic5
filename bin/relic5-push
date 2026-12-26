@@ -60,52 +60,50 @@ if [ -z "$PRIVATE" ] && [ -n "${RELIC5_PRIVATE_TEAM:-}" ]; then
   [ -n "$PRIVATE" ] || { echo "refuse: no members: [...] line in $RELIC5_PRIVATE_TEAM" >&2; exit 2; }
 fi
 for p in $PRIVATE; do case "$p" in *[!A-Za-z0-9_.-]*) echo "bad private repo name: '$p'" >&2; exit 2;; esac; done
-# Per-session exclude list (relic5#12): one uuid per line, '#' comments + blank lines ok. Missing file = no exclusions;
-# present but unreadable or holding a non-uuid = refuse (fail closed). Rows with that sid are dropped like private rows.
+# Two lists of what stays out of the hub, '#' comments + blank lines ok: whole sessions (relic5#12, one uuid per line;
+# rows with that sid are dropped like private rows) and single messages (one "<session uuid> <msgkey>" per line, for a chat
+# that stays searchable without a few of its messages). No file = nothing listed; a file that does not say so for certain
+# refuses the push (fail closed). A listed message that no part holds refuses too: one whose key changed would otherwise
+# go out again without a word.
 EXFILE="${RELIC5_EXCLUDE_SESSIONS_FILE:-$HOME/.config/relic5/exclude-sessions.txt}"
-EXCLUDE=""
-if [ -e "$EXFILE" ]; then
-  [ -r "$EXFILE" ] && [ -f "$EXFILE" ] || { echo "refuse: cannot read exclude-sessions file $EXFILE" >&2; exit 2; }
-  while IFS= read -r line || [ -n "$line" ]; do
-    line=$(printf '%s' "$line" | sed 's/#.*//; s/^[[:space:]]*//; s/[[:space:]]*$//')
-    [ -n "$line" ] || continue
-    printf '%s' "$line" | grep -Eqi '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' || { echo "refuse: bad uuid in $EXFILE (line not a uuid)" >&2; exit 2; }
-    EXCLUDE="$EXCLUDE $(printf '%s' "$line" | tr 'A-F' 'a-f')"
-  done < "$EXFILE"
-  EXCLUDE=$(echo $EXCLUDE)
-fi
-# Per-row exclude list: one "<session uuid> <msgkey>" per line, for a chat that stays searchable without a few of its
-# messages. Same file rules as above (fail closed). A listed row that no part holds refuses the push too: a message
-# whose key changed would otherwise go out again without a word.
 ROWFILE="${RELIC5_EXCLUDE_ROWS_FILE:-$HOME/.config/relic5/exclude-rows.txt}"
-EXROWS=""
-ROWDIR=$(dirname "$ROWFILE"); CR=$(printf '\r')
-# "no list" is an answer only if we could look: the first thing that exists on the way up must be a folder we can enter
-d="$ROWDIR"
-while [ ! -e "$d" ] && [ ! -L "$d" ]; do d=$(dirname "$d"); done
-[ -d "$d" ] && [ -x "$d" ] || { echo "refuse: cannot look into $d for the exclude-rows file" >&2; exit 2; }
-if [ -e "$ROWFILE" ] || [ -L "$ROWFILE" ]; then   # a dead link is a list that cannot be read, not "no list"
+CR=$(printf '\r')
+UUID='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+# read_list <name> <file> <pattern of a line> <a line in words>: the clean lines, or why not (then the push ends)
+read_list() {
+  # "no list" is an answer only if we could look: the first thing that exists on the way up must be a folder we can enter
+  d=$(dirname "$2")
+  while [ ! -e "$d" ] && [ ! -L "$d" ]; do d=$(dirname "$d"); done
+  [ -d "$d" ] && [ -x "$d" ] || { echo "refuse: cannot look into $d for the $1 file" >&2; return 2; }
+  [ -e "$2" ] || [ -L "$2" ] || return 0   # a dead link is a list that cannot be read, not "no list"
   # 0 bytes is what a full disk leaves of a file: nothing listed = a file with one comment line
-  [ -r "$ROWFILE" ] && [ -f "$ROWFILE" ] && [ -s "$ROWFILE" ] || { echo "refuse: exclude-rows file $ROWFILE is empty or cannot be read (nothing to leave out = one comment line)" >&2; exit 2; }
+  [ -r "$2" ] && [ -f "$2" ] && [ -s "$2" ] || { echo "refuse: $1 file $2 is empty or cannot be read (nothing to leave out = one comment line)" >&2; return 2; }
   # read drops NUL bytes without a word, and a crash can leave a file full of them
-  [ "$(tr -d '\000' <"$ROWFILE" | wc -c)" = "$(wc -c <"$ROWFILE")" ] || { echo "refuse: NUL bytes in $ROWFILE" >&2; exit 2; }
+  [ "$(tr -d '\000' <"$2" | wc -c)" = "$(wc -c <"$2")" ] || { echo "refuse: NUL bytes in $2" >&2; return 2; }
   while IFS= read -r line || [ -n "$line" ]; do
     line=${line%"$CR"}   # Windows line ends; any other CR would hide the lines after a comment
-    case "$line" in *"$CR"*) echo "refuse: a carriage return inside a line of $ROWFILE" >&2; exit 2;; esac
+    case "$line" in *"$CR"*) echo "refuse: a carriage return inside a line of $2" >&2; return 2;; esac
     line=$(printf '%s' "$line" | tr '\t' ' ' | sed 's/#.*//; s/^ *//; s/ *$//; s/  */ /g' | tr 'A-F' 'a-f')
     [ -n "$line" ] || continue
-    printf '%s' "$line" | grep -Eq '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12} [0-9a-f]{32}$' || { echo "refuse: bad line in $ROWFILE (want: <session uuid> <msgkey>)" >&2; exit 2; }
-    EXROWS="$EXROWS ${line% *}:${line#* }"
-  done < "$ROWFILE"
-  EXROWS=$(echo $EXROWS)
-fi
+    printf '%s' "$line" | grep -Eq "^$3\$" || { echo "refuse: bad line in $2 (want: $4)" >&2; return 2; }
+    printf '%s\n' "$line"
+  done < "$2"
+}
+EXCLUDE=$(read_list exclude-sessions "$EXFILE" "$UUID" "<session uuid>") || exit 2
+EXROWS=$(read_list exclude-rows "$ROWFILE" "$UUID [0-9a-f]{32}" "<session uuid> <msgkey>") || exit 2
+EXCLUDE=$(echo $EXCLUDE); EXROWS=$(printf '%s' "$EXROWS" | tr ' \n' ': ')
 FILTER="$PRIVATE$EXCLUDE$EXROWS"   # not empty = send the filtered copies
 PSTAGE="${RELIC5_PRIVATE_STAGE:-$HOME/.cache/relic5/push-filtered}"
-# A row list that was there and is gone is not "nothing listed": refuse. To take the last row off, leave one comment line.
-if [ -n "$EXROWS" ]; then { mkdir -p "$PSTAGE" && : > "$PSTAGE/.had-rows"; } || { echo "refuse: cannot write in $PSTAGE" >&2; exit 2; }
-elif [ -e "$ROWFILE" ]; then [ -n "$DRY" ] || rm -f "$PSTAGE/.had-rows"   # a dry run never takes the mark away (it may set it)
-elif [ -e "$PSTAGE/.had-rows" ]; then echo "refuse: the exclude-rows file $ROWFILE is gone, the last push had one (nothing to leave out any more = a file with one comment line)" >&2; exit 2
-fi
+# A list that was there and is gone is not "nothing listed": refuse. To take the last line off, leave one comment line.
+# keep_mark <name> <file> <what it lists> <mark>
+keep_mark() {
+  if [ -n "$3" ]; then { mkdir -p "$PSTAGE" && : > "$PSTAGE/$4"; } || { echo "refuse: cannot write in $PSTAGE" >&2; return 2; }
+  elif [ -e "$2" ]; then [ -n "$DRY" ] || rm -f "$PSTAGE/$4" || :   # a dry run never takes the mark away (it may set it)
+  elif [ -e "$PSTAGE/$4" ]; then echo "refuse: the $1 file $2 is gone, the last push had one (nothing to leave out any more = a file with one comment line)" >&2; return 2
+  fi
+}
+keep_mark exclude-sessions "$EXFILE" "$EXCLUDE" .had-sessions || exit 2
+keep_mark exclude-rows "$ROWFILE" "$EXROWS" .had-rows || exit 2
 
 case "$MACHINE" in *[!a-z0-9-]*|"") echo "bad machine name: '$MACHINE'" >&2; exit 2;; esac
 [ -d "$SRC" ] || { echo "no $SRC" >&2; exit 2; }

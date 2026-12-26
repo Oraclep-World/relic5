@@ -335,6 +335,8 @@ def test_excluded_rows_never_leave_the_machine(env, tmp_path):
     sess.write_text(a + "\n")
     assert push(dict(e, RELIC5_EXCLUDE_SESSIONS_FILE=str(sess))).returncode == 0
     assert got("text/2026-10.parquet") == ["other chat", "no key"]
+    sess.write_text("# nobody\n")                         # off the list again: emptied first, then the file may go
+    assert push(dict(e, RELIC5_EXCLUDE_SESSIONS_FILE=str(sess))).returncode == 0
     # the list is gone: refused, the row does not come back by itself
     ex.rename(tmp_path / "moved")
     r = push(e)
@@ -366,17 +368,19 @@ def test_excluded_rows_never_leave_the_machine(env, tmp_path):
     assert r.returncode == 1 and "cannot filter single rows" in r.stderr
 
 
-def test_a_row_list_that_cannot_be_trusted_sends_nothing(env, tmp_path):
+@pytest.mark.parametrize("name", ["ROWS", "SESSIONS"])
+def test_a_list_that_cannot_be_trusted_sends_nothing(env, tmp_path, name):
     """Each way in which a list is there but does not say what it should: refused at a FIRST push, no message on the hub."""
     import pyarrow as pa, pyarrow.parquet as pq
     src, hub, e = env
-    a, k = "11111111-2222-3333-4444-555555555555", "a1" * 16
+    a, b, k = "11111111-2222-3333-4444-555555555555", "99999999-8888-7777-6666-555555555555", "a1" * 16
+    var, listed = f"RELIC5_EXCLUDE_{name}_FILE", f"{a} {k}" if name == "ROWS" else a
     (src / "tools/2026-10.parquet").unlink()
-    pq.write_table(pa.table({"sid": [a, a], "msgkey": [k, "b2" * 16], "cat": ["x", "x"], "text": ["bad", "keep"]}), src / "text/2026-10.parquet")
+    pq.write_table(pa.table({"sid": [a, b], "msgkey": [k, "b2" * 16], "cat": ["x", "x"], "text": ["bad", "keep"]}), src / "text/2026-10.parquet")
     lists = tmp_path / "lists"
     lists.mkdir()
-    ex = lists / "rows.txt"
-    e = dict(e, HOME=str(tmp_path / "me"), RELIC5_CONFIG="0", RELIC5_SCAN=str(tmp_path / "scan"), RELIC5_EXCLUDE_ROWS_FILE=str(ex))
+    ex = lists / "list.txt"
+    e = dict(e, HOME=str(tmp_path / "me"), RELIC5_CONFIG="0", RELIC5_SCAN=str(tmp_path / "scan"), **{var: str(ex)})
     part = hub / "relic5/parts/m5/text/2026-10.parquet"
     def refused(why):
         r = push(e)
@@ -386,9 +390,9 @@ def test_a_row_list_that_cannot_be_trusted_sends_nothing(env, tmp_path):
     ex.unlink()
     ex.write_text("")
     refused("empty or cannot be read")
-    ex.write_bytes(f"# old line ends\r{a} {k}\r".encode())
+    ex.write_bytes(f"# old line ends\r{listed}\r".encode())
     refused("carriage return")
-    ex.write_text(f"{a} {k}\n")
+    ex.write_text(listed + "\n")
     ex.write_bytes(b"\0" * 70)                             # what a crash can leave: the right size, all zeros
     refused("NUL bytes")
     ex.write_bytes(b"# mine\n" + b"\0" * 70)
@@ -397,19 +401,19 @@ def test_a_row_list_that_cannot_be_trusted_sends_nothing(env, tmp_path):
     away = tmp_path / "away"
     (tmp_path / "deadlink").symlink_to(tmp_path / "nowhere")
     away.write_text("a file")
-    here = e["RELIC5_EXCLUDE_ROWS_FILE"]
-    for where in (tmp_path / "deadlink/rows.txt", tmp_path / "deadlink/deeper/rows.txt", away / "rows.txt"):
-        e["RELIC5_EXCLUDE_ROWS_FILE"] = str(where)
+    here = e[var]
+    for where in (tmp_path / "deadlink/list.txt", tmp_path / "deadlink/deeper/list.txt", away / "list.txt"):
+        e[var] = str(where)
         refused("cannot look into")
-    e["RELIC5_EXCLUDE_ROWS_FILE"] = here
-    ex.write_text(f"{a} {k}\n")
+    e[var] = here
+    ex.write_text(listed + "\n")
     if os.geteuid() != 0:
         lists.chmod(0o600)
         refused("cannot look into")
         (lists / "sub").mkdir() if os.access(lists, os.X_OK) else None
-        e["RELIC5_EXCLUDE_ROWS_FILE"] = str(lists / "sub/rows.txt")
+        e[var] = str(lists / "sub/list.txt")
         refused("cannot look into")                          # closed further up
-        e["RELIC5_EXCLUDE_ROWS_FILE"] = here
+        e[var] = here
         lists.chmod(0o700)
     assert push(e).returncode == 0 and pq.read_table(part).column("text").to_pylist() == ["keep"]
     # the list emptied, then only a dry run, then the list gone: still refused
