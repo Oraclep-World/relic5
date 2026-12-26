@@ -80,10 +80,15 @@ fi
 ROWFILE="${RELIC5_EXCLUDE_ROWS_FILE:-$HOME/.config/relic5/exclude-rows.txt}"
 EXROWS=""
 ROWDIR=$(dirname "$ROWFILE"); CR=$(printf '\r')
-[ ! -d "$ROWDIR" ] || [ -x "$ROWDIR" ] || { echo "refuse: cannot look into $ROWDIR for the exclude-rows file" >&2; exit 2; }
+# "no list" is an answer only if we could look: the first thing that exists on the way up must be a folder we can enter
+d="$ROWDIR"
+while [ ! -e "$d" ] && [ ! -L "$d" ]; do d=$(dirname "$d"); done
+[ -d "$d" ] && [ -x "$d" ] || { echo "refuse: cannot look into $d for the exclude-rows file" >&2; exit 2; }
 if [ -e "$ROWFILE" ] || [ -L "$ROWFILE" ]; then   # a dead link is a list that cannot be read, not "no list"
   # 0 bytes is what a full disk leaves of a file: nothing listed = a file with one comment line
   [ -r "$ROWFILE" ] && [ -f "$ROWFILE" ] && [ -s "$ROWFILE" ] || { echo "refuse: exclude-rows file $ROWFILE is empty or cannot be read (nothing to leave out = one comment line)" >&2; exit 2; }
+  # read drops NUL bytes without a word, and a crash can leave a file full of them
+  [ "$(tr -d '\000' <"$ROWFILE" | wc -c)" = "$(wc -c <"$ROWFILE")" ] || { echo "refuse: NUL bytes in $ROWFILE" >&2; exit 2; }
   while IFS= read -r line || [ -n "$line" ]; do
     line=${line%"$CR"}   # Windows line ends; any other CR would hide the lines after a comment
     case "$line" in *"$CR"*) echo "refuse: a carriage return inside a line of $ROWFILE" >&2; exit 2;; esac
@@ -98,7 +103,7 @@ FILTER="$PRIVATE$EXCLUDE$EXROWS"   # not empty = send the filtered copies
 PSTAGE="${RELIC5_PRIVATE_STAGE:-$HOME/.cache/relic5/push-filtered}"
 # A row list that was there and is gone is not "nothing listed": refuse. To take the last row off, leave one comment line.
 if [ -n "$EXROWS" ]; then { mkdir -p "$PSTAGE" && : > "$PSTAGE/.had-rows"; } || { echo "refuse: cannot write in $PSTAGE" >&2; exit 2; }
-elif [ -e "$ROWFILE" ]; then [ -n "$DRY" ] || rm -f "$PSTAGE/.had-rows"   # a dry run changes nothing
+elif [ -e "$ROWFILE" ]; then [ -n "$DRY" ] || rm -f "$PSTAGE/.had-rows"   # a dry run never takes the mark away (it may set it)
 elif [ -e "$PSTAGE/.had-rows" ]; then echo "refuse: the exclude-rows file $ROWFILE is gone, the last push had one (nothing to leave out any more = a file with one comment line)" >&2; exit 2
 fi
 
@@ -221,7 +226,7 @@ def filt(a, b, stream=False):
     n = pc.sum(m).as_py() or 0
     os.makedirs(os.path.dirname(b), exist_ok=True)
     pq.write_table(t.filter(pc.invert(m)), b + ".tmp")
-    # the stage copy carries the source's mtime, so an unchanged month is skipped by rsync. When only the private list
+    # when the source changed, the stage copy carries its mtime, so rsync skips a month it has sent. When only a list
     # changed, the source's mtime is unchanged too: keep the write time instead, so rsync sends the new copy even if
     # its size happens to match the old one.
     # The first filtered copy after an unfiltered push has no old signature: it keeps the write time too.

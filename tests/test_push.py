@@ -389,9 +389,27 @@ def test_a_row_list_that_cannot_be_trusted_sends_nothing(env, tmp_path):
     ex.write_bytes(f"# old line ends\r{a} {k}\r".encode())
     refused("carriage return")
     ex.write_text(f"{a} {k}\n")
+    ex.write_bytes(b"\0" * 70)                             # what a crash can leave: the right size, all zeros
+    refused("NUL bytes")
+    ex.write_bytes(b"# mine\n" + b"\0" * 70)
+    refused("NUL bytes")
+    # the list cannot be looked for: on the way up stands no folder that can be entered
+    away = tmp_path / "away"
+    (tmp_path / "deadlink").symlink_to(tmp_path / "nowhere")
+    away.write_text("a file")
+    here = e["RELIC5_EXCLUDE_ROWS_FILE"]
+    for where in (tmp_path / "deadlink/rows.txt", tmp_path / "deadlink/deeper/rows.txt", away / "rows.txt"):
+        e["RELIC5_EXCLUDE_ROWS_FILE"] = str(where)
+        refused("cannot look into")
+    e["RELIC5_EXCLUDE_ROWS_FILE"] = here
+    ex.write_text(f"{a} {k}\n")
     if os.geteuid() != 0:
         lists.chmod(0o600)
         refused("cannot look into")
+        (lists / "sub").mkdir() if os.access(lists, os.X_OK) else None
+        e["RELIC5_EXCLUDE_ROWS_FILE"] = str(lists / "sub/rows.txt")
+        refused("cannot look into")                          # closed further up
+        e["RELIC5_EXCLUDE_ROWS_FILE"] = here
         lists.chmod(0o700)
     assert push(e).returncode == 0 and pq.read_table(part).column("text").to_pylist() == ["keep"]
     # the list emptied, then only a dry run, then the list gone: still refused
@@ -420,3 +438,32 @@ def test_the_first_list_after_an_unfiltered_push_is_sent(env, tmp_path):
     ex.write_text(f"{a} {k}\n")
     assert push(e).returncode == 0
     assert pq.read_table(part).column("text").to_pylist() == ["keep"] and int(part.stat().st_mtime) != 1_700_000_000
+
+
+def test_a_part_replaced_between_the_two_reads(env, tmp_path):
+    """The extractor may write a part anew while the push looks at it: the mask must be the one of the rows that are written."""
+    import sys
+    import pyarrow as pa, pyarrow.parquet as pq
+    src, hub, e = env
+    a, k, k2 = "11111111-2222-3333-4444-555555555555", "a1" * 16, "b2" * 16
+    (src / "tools/2026-10.parquet").unlink()
+    f, new = src / "text/2026-10.parquet", tmp_path / "new.parquet"
+    def part(rows, to): pq.write_table(pa.table({"sid": [a, a], "msgkey": [r[0] for r in rows], "cat": ["x", "x"], "text": [r[1] for r in rows]}), to)
+    part([(k, "bad"), (k2, "keep")], f)
+    part([(k2, "keep"), (k, "bad")], new)                    # the same rows, the other way round
+    ex, site = tmp_path / "rows.txt", tmp_path / "site"
+    ex.write_text(f"{a} {k}\n")
+    site.mkdir()
+    (site / "sitecustomize.py").write_text(
+        "import os, shutil, pyarrow.parquet as pq\n"
+        "real = pq.read_table\n"
+        "def read_table(p, *a, **kw):\n"
+        "    t = real(p, *a, **kw)\n"
+        f"    if kw.get('columns') and os.path.exists({str(new)!r}): os.replace({str(new)!r}, p)\n"
+        "    return t\n"
+        "pq.read_table = read_table\n")
+    r = push(dict(e, HOME=str(tmp_path / "me"), RELIC5_CONFIG="0", RELIC5_SCAN=str(tmp_path / "scan"), RELIC5_EXCLUDE_ROWS_FILE=str(ex),
+                  PYTHONPATH=str(site), RELIC5_PY=os.environ.get("RELIC5_PY", sys.executable)))
+    assert r.returncode == 0, r.stderr
+    assert not new.exists()                                   # it really was replaced in between
+    assert pq.read_table(hub / "relic5/parts/m5/text/2026-10.parquet").column("text").to_pylist() == ["keep"]
