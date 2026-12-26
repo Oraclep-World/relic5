@@ -60,6 +60,7 @@ All optional; the defaults are ours.
 | `RELIC5_S3_ENDPOINT` | `http://127.0.0.1:9200` | S3 hub / offsite endpoint (offsite is off unless set) |
 | `RELIC5_RELIC4` | empty | relic4 checkout for the (disabled) gb300 engine |
 | `RELIC5_MEMORY`, `RELIC5_CONFIG`, `RELIC5_GIT` | `1` | set `0` to skip memory notes / config files / git commits in `bin/relic5-push` |
+| `RELIC5_ARRA_ORIGINS` | empty | the pages of other origins that may read `/arra/api`, e.g. `https://studio.buildwithoracle.com`; `local` = a page on any port of this machine; empty = none (upstream lets its own apps in) |
 | `RELIC5_EXCLUDE_SESSIONS_FILE`, `RELIC5_EXCLUDE_ROWS_FILE` | `~/.config/relic5/exclude-sessions.txt`, `~/.config/relic5/exclude-rows.txt` | the two lists of `bin/relic5-push`; no file = nothing left out, unless the last push had one: then it refuses |
 | `RELIC5_PUSH_STATE` | `~/.local/state/relic5` | where `bin/relic5-push` marks that the last push had a list |
 
