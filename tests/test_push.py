@@ -28,7 +28,8 @@ def env(tmp_path):
              RELIC5_NEW_MACHINE="1", RELIC5_MACHINE_FILE=str(tmp_path / "no-name-file"),
              RELIC5_EXCLUDE_SESSIONS_FILE=str(tmp_path / "no-exclude-file"),
              RELIC5_EXCLUDE_ROWS_FILE=str(tmp_path / "no-rows-file"),
-             RELIC5_PRIVATE_STAGE=str(tmp_path / "own-stage"))   # never this machine's cache folder   # never read the real exclude list   # never walk this machine's real ghq tree
+             RELIC5_PUSH_STATE=str(tmp_path / "own-state"),
+             RELIC5_PRIVATE_STAGE=str(tmp_path / "own-stage"))   # never this machine's cache or state folder   # never read the real exclude list   # never walk this machine's real ghq tree
     return src, hub, e
 
 
@@ -515,12 +516,12 @@ def test_a_part_without_rows_is_no_trouble_for_a_row_list(env, tmp_path):
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root enters every folder")
 def test_a_mark_that_cannot_be_looked_for_refuses(env, tmp_path):
-    """The list gone and the stage folder closed: "no mark" would be a guess."""
+    """The list gone and the folder of the marks closed: "no mark" would be a guess."""
     src, hub, e = env
     shut = tmp_path / "shut"
-    (shut / "stage").mkdir(parents=True)
+    (shut / "state").mkdir(parents=True)
     shut.chmod(0)
-    r = push(dict(e, RELIC5_PRIVATE_STAGE=str(shut / "stage")))
+    r = push(dict(e, RELIC5_PUSH_STATE=str(shut / "state")))
     shut.chmod(0o700)
     assert r.returncode == 2 and "cannot look into" in r.stderr
     assert not (hub / "relic5/parts/m5/text/2026-10.parquet").exists()
@@ -542,20 +543,217 @@ def test_a_list_that_is_away_or_empty_for_a_moment_is_not_an_emptied_one(env, tm
     part = hub / "relic5/parts/m5/text/2026-10.parquet"
     assert push(e).returncode == 0
     ex.rename(aside)
-    fake = tmp_path / "fakebin/tr"                           # the first tool that runs after both lists were read
-    fake.write_text(f"#!/bin/sh\n[ \"$1\" = ' \\n' ] && mv '{aside}' '{ex}' 2>/dev/null\nexec {shutil.which('tr')} \"$@\"\n")
-    fake.chmod(0o755)
+    fake, perl = tmp_path / "fakebin/perl", shutil.which("perl")
+    def after_the_read(what):                                 # the reader runs, and right after it the list changes
+        fake.write_text(f"#!/bin/sh\n{perl} \"$@\"; rc=$?\n{what}\nexit $rc\n")
+        fake.chmod(0o755)
+    after_the_read(f"mv '{aside}' '{ex}'")
     r = push(e)
     assert ex.exists() and not aside.exists()                 # it really came back during the push
     assert r.returncode == 2 and "is gone" in r.stderr, r.stderr
     assert pq.read_table(part).column("text").to_pylist() == ["keep"]
+    fake.unlink()
     assert push(e).returncode == 0                            # the next push is a good one again
     assert pq.read_table(part).column("text").to_pylist() == ["keep"]
-    n, fake = tmp_path / "calls", tmp_path / "fakebin/wc"      # the second wc is the last check before the lines are read
-    fake.write_text(f"#!/bin/sh\n{shutil.which('wc')} \"$@\"\necho x >>'{n}'\n[ \"$(grep -c x '{n}')\" = 2 ] && : >'{ex}'\nexit 0\n")
-    fake.chmod(0o755)
+    after_the_read(f": > '{ex}'")
     assert push(e).returncode == 0
     assert ex.read_text() == ""                               # it really was emptied during the push
     assert pq.read_table(part).column("text").to_pylist() == ["keep"]
     r = push(e)                                               # and an empty file is still no emptied list
     assert r.returncode == 2 and "empty or cannot be read" in r.stderr
+
+
+def two_chats(env, tmp_path, name):
+    """chat a holds a listed message (or is listed itself), chat b stays; one good push is done"""
+    import pyarrow as pa, pyarrow.parquet as pq
+    src, hub, e = env
+    a, b, k = "abcdef11-2222-3333-4444-555555555555", "99999999-8888-7777-6666-555555555555", "a1" * 16
+    (src / "tools/2026-10.parquet").unlink()
+    pq.write_table(pa.table({"sid": [a, b], "msgkey": [k, "b2" * 16], "cat": ["x", "y-oracle"], "text": ["bad", "keep"]}), src / "text/2026-10.parquet")
+    scan, ex = tmp_path / "scan", tmp_path / "list.txt"
+    (scan / "meta").mkdir(parents=True)
+    pq.write_table(pa.table({"sid": [a, b], "cat": ["x", "y-oracle"], "title": ["bad", "keep"]}), scan / "meta/sessions.parquet")
+    ex.write_text((f"{a} {k}" if name == "ROWS" else a) + "\n")
+    e = dict(e, HOME=str(tmp_path / "me"), RELIC5_CONFIG="0", RELIC5_SCAN=str(scan), **{f"RELIC5_EXCLUDE_{name}_FILE": str(ex)})
+    r = push(e)
+    assert r.returncode == 0, r.stderr
+    return a, b, ex, e, hub / "relic5/parts/m5"
+
+
+BOTH = pytest.mark.parametrize("name", ["ROWS", "SESSIONS"])
+
+
+@BOTH
+@pytest.mark.parametrize("how", ["kill -9 $$", "exit 0", "printf 'private=;sessions=;ro'"])
+def test_a_reader_that_dies_sends_nothing(env, tmp_path, name, how):
+    """No memory, or cut short in the middle: that is no empty list, and the mark stays."""
+    import pyarrow.parquet as pq
+    a, b, ex, e, base = two_chats(env, tmp_path, name)
+    fake = tmp_path / "fakebin/perl"
+    fake.write_text(f"#!/bin/sh\n{how}\n")
+    fake.chmod(0o755)
+    assert push(e).returncode == 2
+    fake.unlink()
+    assert pq.read_table(base / "text/2026-10.parquet").column("text").to_pylist() == ["keep"]
+    ex.unlink()
+    assert "is gone" in push(e).stderr
+
+
+@BOTH
+def test_the_mark_outlives_the_cache_and_a_push_that_failed(env, tmp_path, name):
+    import shutil
+    a, b, ex, e, base = two_chats(env, tmp_path, name)
+    line = ex.read_text()
+    shutil.rmtree(tmp_path / "own-stage")
+    ex.unlink()
+    r = push(e)
+    assert r.returncode == 2 and "is gone" in r.stderr        # cache emptied and list gone
+    ex.write_text("\n")
+    r = push(e)
+    assert r.returncode == 2 and "says nothing" in r.stderr   # only an empty line: not emptied on purpose
+    ex.write_text("# nobody\n")
+    fake = tmp_path / "fakebin/rsync"
+    fake.write_text("#!/bin/sh\nexit 12\n")
+    fake.chmod(0o755)
+    assert push(e).returncode == 1
+    fake.unlink()
+    ex.unlink()
+    assert "is gone" in push(e).stderr                        # a failed push took no mark away
+    ex.write_text("# nobody\n")
+    assert push(e).returncode == 0
+    ex.unlink()
+    assert push(e).returncode == 0                            # a good one did
+
+
+@BOTH
+def test_titles_and_summaries_of_what_is_listed_stay_here(env, tmp_path, name):
+    import json
+    import pyarrow.parquet as pq
+    src, hub, _ = env
+    a, b, ex, e, base = two_chats(env, tmp_path, name)
+    t = pq.read_table(base / "meta/sessions.parquet").to_pylist()
+    assert [(r["sid"], r["title"]) for r in t] == ([(a, None), (b, "keep")] if name == "ROWS" else [(b, "keep")])
+    lines = [json.dumps({"sid": a.upper(), "answer": "bad"}), json.dumps({"sid": b, "answer": "keep"}), "half a li"]
+    lines += [json.dumps({"sid": x, "answer": "bad"}) for x in (f" {a} ", None, [a])]
+    (src / "report/session-readings.jsonl").write_text("\n".join(lines) + "\n")
+    (src / "report/readings.jsonl").write_text('{"unit": "2026-10-01 day", "answer": "bad"}\n')
+    assert push(e).returncode == 0
+    out = hub / "relic5/readings"
+    assert (out / "sessions/m5.jsonl").read_text() == lines[1] + "\n"
+    assert not (out / "m5.jsonl").exists()                    # a window reading names no session: it stays here
+    ex.write_text("# nobody\n")
+    assert push(e).returncode == 0
+    assert (out / "m5.jsonl").exists() and len((out / "sessions/m5.jsonl").read_text().splitlines()) == 6
+    ex.write_text(f"{a} {'a1' * 16}\n" if name == "ROWS" else a + "\n")
+    (src / "report/session-readings.jsonl").write_text(lines[0] + "\n")
+    assert push(e).returncode == 0
+    assert (out / "sessions/m5.jsonl").read_text() == ""      # no line left: the hub does not keep the older file
+
+
+def test_summaries_of_private_repos_stay_here(env, tmp_path):
+    import json
+    import pyarrow.parquet as pq
+    src, hub, _ = env
+    a, b, ex, e, base = two_chats(env, tmp_path, "ROWS")
+    ex.write_text("# nobody\n")
+    cut = json.dumps({"sid": a, "en": "~"}).encode().replace(b"~", b"\xe0\xb8") + b"\n"   # a Thai letter cut in two
+    (src / "report/session-readings.jsonl").write_bytes(cut + "".join(json.dumps({"sid": s}) + "\n" for s in (b, "unknown")).encode())
+    r = push(dict(e, RELIC5_PRIVATE="y-oracle"))
+    assert r.returncode == 0 and "warning" not in r.stderr
+    assert (hub / "relic5/readings/sessions/m5.jsonl").read_bytes() == cut
+    assert pq.read_table(base / "text/2026-10.parquet").column("text").to_pylist() == ["bad"]
+    assert push(dict(e, RELIC5_PRIVATE="Y-Oracle")).returncode == 0        # written with capitals: the same repo
+    assert pq.read_table(base / "text/2026-10.parquet").column("text").to_pylist() == ["bad"]
+    r = push(dict(e, RELIC5_PRIVATE="y-oracle y-oracle-oracle"))
+    assert "1 of 2 private repos have no session" in r.stderr and "y-oracle" not in r.stderr
+
+
+def test_a_session_list_and_parts_it_does_not_fit(env, tmp_path):
+    import pyarrow as pa, pyarrow.parquet as pq
+    src, hub, _ = env
+    a, b, ex, e, base = two_chats(env, tmp_path, "SESSIONS")
+    pq.write_table(pa.table({"sid": [a.upper(), b], "cat": ["x", "x"], "text": ["bad", "keep 2"]}), src / "text/2026-11.parquet")
+    r = push(e)
+    assert r.returncode == 0 and "warning" not in r.stderr
+    assert pq.read_table(base / "text/2026-11.parquet").column("text").to_pylist() == ["keep 2"]   # capitals in the part
+    ex.write_text(f"{a}\n{a[:-1]}6\n")                       # one wrong digit
+    r = push(e)
+    assert r.returncode == 0 and "1 of 2 listed sessions are not in the session table" in r.stderr and a[:-1] not in r.stderr
+    pq.write_table(pa.table({"cat": ["x"], "text": ["bad"]}), src / "tools/2026-10.parquet")
+    r = push(e)
+    assert r.returncode == 1 and "no sid column" in r.stderr
+    assert not (base / "tools/2026-10.parquet").exists()
+
+
+@BOTH
+def test_a_staged_month_that_left_the_source_is_filtered_too(env, tmp_path, name):
+    """Listed after the month was staged; the hub's folder is new, so the staged copy is what it gets."""
+    import shutil
+    import pyarrow.parquet as pq
+    src, hub, _ = env
+    a, b, ex, e, base = two_chats(env, tmp_path, name)
+    line = ex.read_text()
+    ex.write_text("# nobody\n")
+    e = dict(e, RELIC5_PRIVATE="z-oracle")                    # keeps the stage in use
+    assert push(e).returncode == 0
+    assert pq.read_table(base / "text/2026-10.parquet").num_rows == 2
+    shutil.copy(src / "text/2026-10.parquet", src / "text/2026-11.parquet")
+    (src / "text/2026-10.parquet").unlink()
+    shutil.rmtree(base)
+    ex.write_text(line)
+    r = push(e)
+    assert r.returncode == 0, r.stderr
+    for m in ("10", "11"):
+        assert pq.read_table(base / f"text/2026-{m}.parquet").column("text").to_pylist() == ["keep"]
+    (src / "text/2026-11.parquet").unlink()                   # now it stands in staged copies only, already taken out
+    for _ in range(2):
+        r = push(e)
+        assert r.returncode == 0, r.stderr
+
+
+@pytest.mark.parametrize("line", ["[x; y]", "[y; x]", "[x;y]", "[y, x;z]", "[a;end, y]", "[y$(id)]"])
+def test_a_bad_name_in_the_private_team_sends_nothing(env, tmp_path, line):
+    src, hub, _ = env
+    a, b, ex, e, base = two_chats(env, tmp_path, "ROWS")
+    before = (base / "text/2026-10.parquet").read_bytes()
+    team = tmp_path / "private.yaml"
+    team.write_text(f"members: {line}\n")
+    ex.write_text("# nobody\n")
+    r = push(dict(e, RELIC5_PRIVATE_TEAM=str(team)))
+    assert r.returncode == 2 and "bad private house name" in r.stderr
+    assert (base / "text/2026-10.parquet").read_bytes() == before
+
+
+def test_a_copy_of_an_older_filter_is_not_used_again(env, tmp_path):
+    """Same source, same list: only the number of the filter says that the staged copy is an old one."""
+    import re
+    import pyarrow.parquet as pq
+    src, hub, _ = env
+    a, b, ex, e, base = two_chats(env, tmp_path, "SESSIONS")
+    stage = tmp_path / "own-stage"
+    for d, f in (("text", "2026-10.parquet"), ("meta", "sessions.parquet")):
+        sig = stage / d / f".{f}.src"
+        old = re.sub(r"filter=\d+ ", "", sig.read_text())
+        assert old != sig.read_text()
+        sig.write_text(old)
+        (stage / d / f).write_bytes((src / "text/2026-10.parquet" if d == "text" else tmp_path / "scan/meta/sessions.parquet").read_bytes())
+    assert push(e).returncode == 0
+    assert pq.read_table(base / "text/2026-10.parquet").column("text").to_pylist() == ["keep"]
+    assert pq.read_table(base / "meta/sessions.parquet").column("sid").to_pylist() == [b]
+
+
+@BOTH
+def test_a_slow_push_leaves_the_mark_of_a_later_one(env, tmp_path, name):
+    """This push read a list emptied on purpose; while it sends, another one reads a new line and sets its mark."""
+    import shutil
+    a, b, ex, e, base = two_chats(env, tmp_path, name)
+    mark, fake = tmp_path / f"own-state/had-{name.lower()}", tmp_path / "fakebin/rsync"
+    assert mark.exists()
+    ex.write_text("# nobody\n")
+    fake.write_text(f"#!/bin/sh\nprintf 4711-1 > '{mark}'\nexec {shutil.which('rsync')} \"$@\"\n")
+    fake.chmod(0o755)
+    assert push(e).returncode == 0
+    assert mark.read_text() == "4711-1"
+    fake.unlink()
+    assert push(e).returncode == 0
+    assert not mark.exists()                                  # nobody in between: it goes
