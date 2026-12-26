@@ -32,7 +32,7 @@ Also fixed (found while running it on `main`):
 - The CLI (`relic5 search`, `status`, ...) needed `~/.config/relic5/token` even against a loopback hub. A missing token
   file is now fine when `RELIC5_URL` is loopback; the hub's loopback door needs none.
 - `bin/relic5-push`: new `RELIC5_MEMORY=0` switch to skip copying `~/.claude*/projects/*/memory` notes (default is unchanged: on).
-- `bin/relic5-push`: two lists of what stays out of the hub, one per line: whole sessions (`exclude-sessions.txt`, a session uuid) and single messages (`exclude-rows.txt`, `<session uuid> <msgkey>`). A list that is there but unreadable, empty, full of NUL bytes or malformed, a list that cannot be looked for or that was there at the last push and is gone, or a listed message that no part holds, refuses the push (nothing to leave out any more = one comment line). The same text in another message has a key of its own: list each one.
+- `bin/relic5-push`: two lists of what stays out of the hub, one per line: whole sessions (`exclude-sessions.txt`, a session uuid) and single messages (`exclude-rows.txt`, `<session uuid> <msgkey>`). One process reads both and the private team; if it dies, nothing is sent. A list that is there but unreadable, empty, full of NUL bytes or malformed, a list that cannot be looked for or that was there at the last push and is gone, a listed message that no part holds, or a part without the columns a list needs, refuses the push (nothing to leave out any more = one comment line). A listed session that is not in the session table gives a warning. The same text in another message has a key of its own: list each one; a message that gets a new key in only one of its parts leaves with that key. Summaries follow the lists: no `session-readings.jsonl` line of a chat that is left out or holds a listed message, no title of the latter, and no `readings.jsonl` (it names no session) while anything is left out. What the hub got earlier is not taken back.
 
 Vectors on our GPU are issue #4: see "Meaning search (vectors) on the RTX 4060" below.
 
@@ -60,7 +60,8 @@ All optional; the defaults are ours.
 | `RELIC5_S3_ENDPOINT` | `http://127.0.0.1:9200` | S3 hub / offsite endpoint (offsite is off unless set) |
 | `RELIC5_RELIC4` | empty | relic4 checkout for the (disabled) gb300 engine |
 | `RELIC5_MEMORY`, `RELIC5_CONFIG`, `RELIC5_GIT` | `1` | set `0` to skip memory notes / config files / git commits in `bin/relic5-push` |
-| `RELIC5_EXCLUDE_SESSIONS_FILE`, `RELIC5_EXCLUDE_ROWS_FILE` | `~/.config/relic5/exclude-sessions.txt`, `~/.config/relic5/exclude-rows.txt` | the two lists of `bin/relic5-push`; no file = nothing left out |
+| `RELIC5_EXCLUDE_SESSIONS_FILE`, `RELIC5_EXCLUDE_ROWS_FILE` | `~/.config/relic5/exclude-sessions.txt`, `~/.config/relic5/exclude-rows.txt` | the two lists of `bin/relic5-push`; no file = nothing left out, unless the last push had one: then it refuses |
+| `RELIC5_PUSH_STATE` | `~/.local/state/relic5` | where `bin/relic5-push` marks that the last push had a list |
 
 ## Run it on `main` (no vectors)
 

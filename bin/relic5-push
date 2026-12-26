@@ -54,70 +54,75 @@ DRY=""
 # `members: [a, b]` line names houses, each house = repo <name>-oracle. A team file that is named but unreadable or empty
 # refuses the push (fail closed). Rows are dropped by the session's cat (relic-scan: <org>-<repo>) or cwd.
 PRIVATE="${RELIC5_PRIVATE:-}"
-if [ -z "$PRIVATE" ] && [ -n "${RELIC5_PRIVATE_TEAM:-}" ]; then
-  [ -r "$RELIC5_PRIVATE_TEAM" ] || { echo "refuse: cannot read private team $RELIC5_PRIVATE_TEAM" >&2; exit 2; }
-  PRIVATE=$(sed -n 's/^members:[[:space:]]*\[\(.*\)\].*/\1/p' "$RELIC5_PRIVATE_TEAM" | tr ',' ' ' | xargs -n1 2>/dev/null | sed -n '/./s/$/-oracle/p' | xargs)
-  [ -n "$PRIVATE" ] || { echo "refuse: no members: [...] line in $RELIC5_PRIVATE_TEAM" >&2; exit 2; }
-fi
-for p in $PRIVATE; do case "$p" in *[!A-Za-z0-9_.-]*) echo "bad private repo name: '$p'" >&2; exit 2;; esac; done
-# Two lists of what stays out of the hub, '#' comments + blank lines ok: whole sessions (relic5#12, one uuid per line;
-# rows with that sid are dropped like private rows) and single messages (one "<session uuid> <msgkey>" per line, for a chat
-# that stays searchable without a few of its messages). No file = nothing listed; a file that does not say so for certain
+# What stays out of the hub, read by ONE process: if it dies (no memory, no perl) nothing is sent. A chain of small tools
+# per line would take a line whose tool died for a blank one.
+#   private team    the `members: [a, b]` line, each house = repo <name>-oracle
+#   whole sessions  (relic5#12) one uuid per line; rows with that sid are dropped like private rows
+#   single messages one "<session uuid> <msgkey>" per line, for a chat that stays searchable without a few of its messages
+# In the two lists '#' comments and blank lines are fine. No file = nothing listed; a file that does not say so for certain
 # refuses the push (fail closed). A listed message that no part holds refuses too: one whose key changed would otherwise
 # go out again without a word.
 EXFILE="${RELIC5_EXCLUDE_SESSIONS_FILE:-$HOME/.config/relic5/exclude-sessions.txt}"
 ROWFILE="${RELIC5_EXCLUDE_ROWS_FILE:-$HOME/.config/relic5/exclude-rows.txt}"
-CR=$(printf '\r')
-UUID='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
-# can_look <folder> <what for>: "not there" is an answer only if we could look: the first thing that exists on the way up
-# must be a folder we can enter
-can_look() {
-  d=$1
-  while [ ! -e "$d" ] && [ ! -L "$d" ]; do d=$(dirname "$d"); done
-  [ -d "$d" ] && [ -x "$d" ] || { echo "refuse: cannot look into $d for the $2" >&2; return 2; }
-}
-# read_list <name> <file> <pattern of a line> <a line in words>: the clean lines, or why not (then the push ends)
-read_list() {
-  can_look "$(dirname "$2")" "$1 file" || return 2
-  [ -e "$2" ] || [ -L "$2" ] || return 3   # no list. A dead link is a list that cannot be read, not "no list"
-  # one read, everything below looks at that copy: the file may be written anew while we look
-  lc=$(mktemp) || { echo "refuse: no room for a copy of $2" >&2; return 2; }
-  [ -f "$2" ] && cat "$2" >"$lc" 2>/dev/null || { rm -f "$lc"; echo "refuse: $1 file $2 is empty or cannot be read (nothing to leave out = one comment line)" >&2; return 2; }
-  read_copy "$1" "$2" "$3" "$4"; lr=$?; rm -f "$lc"; return $lr
-}
-read_copy() {
-  # 0 bytes is what a full disk leaves of a file: nothing listed = a file with one comment line
-  [ -s "$lc" ] || { echo "refuse: $1 file $2 is empty or cannot be read (nothing to leave out = one comment line)" >&2; return 2; }
-  # read drops NUL bytes without a word, and a crash can leave a file full of them
-  [ "$(tr -d '\000' <"$lc" | wc -c)" = "$(wc -c <"$lc")" ] || { echo "refuse: NUL bytes in $2" >&2; return 2; }
-  while IFS= read -r line || [ -n "$line" ]; do
-    line=${line%"$CR"}   # Windows line ends; any other CR would hide the lines after a comment
-    case "$line" in *"$CR"*) echo "refuse: a carriage return inside a line of $2" >&2; return 2;; esac
-    line=$(printf '%s' "$line" | tr '\t' ' ' | sed 's/#.*//; s/^ *//; s/ *$//; s/  */ /g' | tr 'A-F' 'a-f')
-    [ -n "$line" ] || continue
-    printf '%s' "$line" | grep -Eq "^$3\$" || { echo "refuse: bad line in $2 (want: $4)" >&2; return 2; }
-    printf '%s\n' "$line"
-  done < "$lc"
-}
-# 3 = no file when it was read: keep_mark goes by that, not by a second look (the file may be back by then)
-EXSEEN=0; EXCLUDE=$(read_list exclude-sessions "$EXFILE" "$UUID" "<session uuid>") || EXSEEN=$?
-[ "$EXSEEN" = 0 ] || [ "$EXSEEN" = 3 ] || exit 2
-ROWSEEN=0; EXROWS=$(read_list exclude-rows "$ROWFILE" "$UUID [0-9a-f]{32}" "<session uuid> <msgkey>") || ROWSEEN=$?
-[ "$ROWSEEN" = 0 ] || [ "$ROWSEEN" = 3 ] || exit 2
-EXCLUDE=$(echo $EXCLUDE); EXROWS=$(printf '%s' "$EXROWS" | tr ' \n' ': ')
-FILTER="$PRIVATE$EXCLUDE$EXROWS"   # not empty = send the filtered copies
+MARKS="${RELIC5_PUSH_STATE:-$HOME/.local/state/relic5}"   # "the last push had a list": not in a cache folder, which may be emptied
 PSTAGE="${RELIC5_PRIVATE_STAGE:-$HOME/.cache/relic5/push-filtered}"
-# A list that was there and is gone is not "nothing listed": refuse. To take the last line off, leave one comment line.
-# keep_mark <name> <file> <what it lists> <mark> <0 = the file was read, 3 = it was not there>
-keep_mark() {
-  can_look "$PSTAGE" "mark of the $1 file" || return 2
-  if [ -n "$3" ]; then { mkdir -p "$PSTAGE" && : > "$PSTAGE/$4"; } || { echo "refuse: cannot write in $PSTAGE" >&2; return 2; }
-  elif [ "$5" = 0 ]; then [ -n "$DRY" ] || rm -f "$PSTAGE/$4" || :   # a dry run never takes the mark away (it may set it)
-  elif [ -e "$PSTAGE/$4" ]; then echo "refuse: the $1 file $2 is gone, the last push had one (nothing to leave out any more = a file with one comment line)" >&2; return 2
-  fi
+TEAM=""; [ -n "$PRIVATE" ] || TEAM="${RELIC5_PRIVATE_TEAM:-}"
+WALLS=$(perl - "$TEAM" "$EXFILE" "$ROWFILE" "$MARKS" <<'PL'
+use strict; use warnings; use File::Basename 'dirname'; use File::Path 'make_path';
+my ($team, $sessions, $rows, $marks) = @ARGV;
+sub refuse { print STDERR "refuse: $_[0]\n"; exit 2 }
+# "not there" is an answer only if we could look: the first thing that exists on the way up must be a folder we can enter
+sub can_look { my ($d, $what) = @_; $d = dirname($d) until -e $d || -l $d; refuse("cannot look into $d for the $what") unless -d $d && -x _ }
+# the file, read once: undef = there is none. A dead link is a list that cannot be read, not "no list"
+sub once {
+  my ($p, $what) = @_;
+  can_look(dirname($p), $what);
+  return undef unless -e $p || -l $p;
+  my $bad = "$what $p is empty or cannot be read (nothing to leave out = one comment line)";
+  refuse($bad) unless -f $p && open(my $f, '<:raw', $p);
+  my ($text, $n) = (''); 1 while $n = sysread($f, $text, 65536, length $text);
+  refuse($bad) if !defined $n || $text eq '';           # 0 bytes is what a full disk leaves of a file
+  refuse("NUL bytes in $p") if $text =~ /\0/;           # a crash can leave a file full of them
+  my @l = split /\n/, $text; s/\r\z// for @l;       # Windows line ends; any other CR would hide the lines after a comment
+  refuse("a carriage return inside a line of $p") if grep { /\r/ } @l;
+  return \@l;
 }
-keep_mark exclude-sessions "$EXFILE" "$EXCLUDE" .had-sessions "$EXSEEN" || exit 2
-keep_mark exclude-rows "$ROWFILE" "$EXROWS" .had-rows "$ROWSEEN" || exit 2
+my $U = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+my (%out, @drop); $out{private} = '';
+if ($team ne '') {
+  my $l = once($team, 'private team') or refuse("cannot read private team $team");
+  my @m = map { /^members:\s*\[(.*)\]/ ? grep { length } split /[\s,"']+/, $1 : () } @$l;
+  refuse("no members: [...] line in $team") unless @m;
+  $out{private} = join ' ', map { "$_-oracle" } @m;
+}
+can_look($marks, 'marks of the last push');
+for (['sessions', $sessions, qr/\A$U\z/, '<session uuid>'], ['rows', $rows, qr/\A$U [0-9a-f]{32}\z/, '<session uuid> <msgkey>']) {
+  my ($name, $p, $want, $say) = @$_; my ($mark, @e) = "$marks/had-$name";
+  my $l = once($p, "exclude-$name file");
+  for (@{$l || []}) {
+    my $x = $_; $x =~ s/#.*//; $x =~ s/^[ \t]+|[ \t]+$//g; $x =~ s/[ \t]+/ /g; $x =~ tr/A-F/a-f/;
+    next if $x eq '';
+    refuse("bad line in $p (want: $say)") unless $x =~ $want;
+    push @e, $x =~ tr/ /:/r;
+  }
+  if (@e) {
+    eval { make_path($marks); 1 } && open(my $f, '>', $mark) or refuse("cannot write in $marks");
+  } elsif ($l) {
+    refuse("$p lists nothing and says nothing (nothing to leave out = one comment line)") unless grep { /#/ } @$l;
+    push @drop, "had-$name";
+  } elsif (-e $mark || -l $mark) {   # a list that was there and is gone is not "nothing listed"
+    refuse("the exclude-$name file $p is gone, the last push had one (nothing to leave out any more = a file with one comment line)");
+  }
+  $out{$name} = "@e";
+}
+print "private=$out{private};sessions=$out{sessions};rows=$out{rows};drop=@drop;end" and close(STDOUT) or refuse("cannot hand over the lists");
+PL
+) || { echo "refuse: what stays out of the hub could not be read" >&2; exit 2; }
+case "$WALLS" in private=*";sessions="*";rows="*";drop="*";end") ;; *) echo "refuse: what stays out of the hub was cut short" >&2; exit 2;; esac
+part_of() { x=${WALLS#*"$1="}; x=${x%%;*}; }
+part_of private; PRIVATE="${PRIVATE:-$x}"; part_of sessions; EXCLUDE=$x; part_of rows; EXROWS=$x; part_of drop; UNMARK=$x
+for p in $PRIVATE; do case "$p" in *[!A-Za-z0-9_.-]*) echo "bad private repo name: '$p'" >&2; exit 2;; esac; done
+FILTER="$PRIVATE$EXCLUDE$EXROWS"   # not empty = send the filtered copies
 
 case "$MACHINE" in *[!a-z0-9-]*|"") echo "bad machine name: '$MACHINE'" >&2; exit 2;; esac
 [ -d "$SRC" ] || { echo "no $SRC" >&2; exit 2; }
@@ -174,17 +179,20 @@ rc=0
 t0=$(date +%s)
 sent_total=0
 SCAN="${RELIC5_SCAN:-$HOME/.relic-scan}/meta"
+RDIR="${RELIC5_READINGS:-$SRC/report}"
 # With private repos: filtered copies of every stream part and of meta/sessions.parquet + vaults.json go to $PSTAGE
 # (rewritten only when the source changed, with the source's mtime), and those are sent instead of the originals.
 if [ -n "$FILTER" ]; then
   PY="${RELIC5_PY:-$(dirname "$0")/../.venv/bin/python}"; [ -x "$PY" ] || PY=python3
-  "$PY" - "$SRC" "$SCAN" "$PSTAGE" "$STREAMS" "$PRIVATE" "$EXCLUDE" "$EXROWS" <<'PY' || { echo "refuse: private filter failed" >&2; exit 1; }
+  "$PY" - "$SRC" "$SCAN" "$PSTAGE" "$STREAMS" "$PRIVATE" "$EXCLUDE" "$EXROWS" "$RDIR" <<'PY' || { echo "refuse: private filter failed" >&2; exit 1; }
 import json, os, sys
 import pyarrow as pa, pyarrow.compute as pc, pyarrow.parquet as pq
 src, scan, stage, streams, private = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].split(), sys.argv[5].split()
 excluded = sys.argv[6].split()
 rows = {tuple(x.split(":")) for x in sys.argv[7].split()}   # (sid, msgkey)
+readings = sys.argv[8]
 found = set()
+chats = {sid for sid, _ in rows}
 
 def row_mask(t):
     """the listed messages, every chunk of them: session AND key must match"""
@@ -192,10 +200,15 @@ def row_mask(t):
     pair = [((s or "").lower(), (k or "").lower()) for s, k in zip(sid, key)]
     return pa.array([p in rows for p in pair], pa.bool_()), {p for p in pair if p in rows}
 
+def low(col):
+    return pc.utf8_lower(pc.fill_null(col.cast(pa.string()), ""))
+
 def private_rows(t):
     m = None
-    if excluded and "sid" in t.schema.names:
-        m = pc.is_in(pc.fill_null(t["sid"].cast(pa.string()), ""), value_set=pa.array(excluded, pa.string()))
+    if excluded:
+        if "sid" not in t.schema.names:
+            raise SystemExit("no sid column: cannot leave out whole sessions")
+        m = pc.is_in(low(t["sid"]), value_set=pa.array(excluded, pa.string()))
     if not private:
         return m if m is not None else pa.array([False] * t.num_rows, pa.bool_())
     if "cat" not in t.schema.names:
@@ -236,6 +249,9 @@ def filt(a, b, stream=False):
         here, seen = row_mask(t)
         found.update(seen)
         m = pc.or_(pc.fill_null(m, False), here)
+    elif chats and "title" in t.schema.names:   # a title can be the text of a listed message
+        i = t.schema.get_field_index("title")
+        t = t.set_column(i, t.schema.field(i), pc.if_else(pc.is_in(low(t["sid"]), value_set=pa.array(sorted(chats), pa.string())), pa.scalar(None, t.schema.field(i).type), t["title"]))
     n = pc.sum(m).as_py() or 0
     os.makedirs(os.path.dirname(b), exist_ok=True)
     pq.write_table(t.filter(pc.invert(m)), b + ".tmp")
@@ -258,10 +274,46 @@ for s in streams:
     for f in sorted(os.listdir(d)):
         if f.endswith(".parquet") and not f.startswith("."):
             dropped += filt(os.path.join(d, f), os.path.join(stage, s, f), stream=True)
+    # a month that is staged but has left the source is still sent from here: today's lists count for it too
+    for f in sorted(os.listdir(os.path.join(stage, s))):
+        b = os.path.join(stage, s, f)
+        if f.endswith(".parquet") and not f.startswith(".") and not os.path.exists(os.path.join(d, f)):
+            t = pq.read_table(b)
+            m = pc.fill_null(private_rows(t), False)
+            if rows:
+                here, seen = row_mask(t)
+                found.update(seen)
+                m = pc.or_(m, here)
+            n = pc.sum(m).as_py() or 0
+            if n:
+                pq.write_table(t.filter(pc.invert(m)), b + ".tmp")
+                os.replace(b + ".tmp", b)
+                dropped += n
 if rows - found:
     raise SystemExit(f"{len(rows - found)} of {len(rows)} listed rows are in no part (key changed? chat gone?): look at the exclude-rows file")
 if os.path.isfile(os.path.join(scan, "sessions.parquet")):
     dropped += filt(os.path.join(scan, "sessions.parquet"), os.path.join(stage, "meta", "sessions.parquet"))
+out = None   # the sessions whose summaries stay here
+if os.path.isfile(os.path.join(scan, "sessions.parquet")):
+    t = pq.read_table(os.path.join(scan, "sessions.parquet"))
+    known = low(t["sid"]).to_pylist()
+    lost = len(set(excluded) - set(known))
+    if lost:   # not a refusal: a chat may be gone for good. No ids in the log
+        print(f"warning: {lost} of {len(set(excluded))} listed sessions are not in the session table (a typing mistake? chat gone?)", file=sys.stderr)
+    out = {s for s, x in zip(known, pc.fill_null(private_rows(t), False).to_pylist()) if x}
+    known = set(known)
+f = os.path.join(readings, "session-readings.jsonl")
+os.makedirs(os.path.join(stage, "report"), exist_ok=True)
+with open(os.path.join(stage, "report", "session-readings.jsonl.tmp"), "w", encoding="utf-8") as to:
+    for line in open(f, encoding="utf-8") if os.path.isfile(f) else ():
+        try:
+            sid = str(json.loads(line)["sid"]).lower()
+        except (ValueError, KeyError, TypeError):
+            sid = ""
+        # a line that names no session, or with private repos one we cannot place, stays here
+        if sid and sid not in chats and sid not in excluded and (sid not in out and sid in known if private and out is not None else not private):
+            to.write(line)
+os.replace(to.name, to.name[:-4])
 v = os.path.join(scan, "vaults.json")
 if os.path.isfile(v):
     j = json.load(open(v))
@@ -548,9 +600,10 @@ fi
 # (report/session-readings.jsonl: one per session, #280) -> <hub root>/readings/<machine>.jsonl and
 # readings/sessions/<machine>.jsonl, where relic_readings and relic_session read them. They were copied by hand until
 # 2026-11-05, and the hub's copy fell 10 days behind without a word (#282). Not for an S3 hub (the readings live on disk).
-RDIR="${RELIC5_READINGS:-$SRC/report}"
 if [ -z "$S3HUB" ] && [ "${RELIC5_PUSH_READINGS:-1}" != 0 ]; then
   rroot="$home/$(dirname "$DEST")/readings"
+  # a window reading sums up every session of its hours and names none: with anything left out it stays here
+  if [ -n "$FILTER" ]; then RDIR="$PSTAGE/report"; fi
   if [ -s "$RDIR/readings.jsonl" ] && { [ -n "$DRY" ] || on_hub "mkdir -p '$rroot'"; }; then
     out=$(rsync -a $DRY --timeout=120 --stats "$RDIR/readings.jsonl" "$R$rroot/$MACHINE.jsonl" 2>&1) || { echo "$out" >&2; rc=1; }
     report readings "$out"
@@ -632,4 +685,6 @@ fi
 if [ $rc -eq 0 ]; then jobev done "\"rc\": 0, \"done\": $sent_total, \"unit\": \"bytes\""; else jobev error "\"rc\": $rc"; fi
 printf '%s relic5 push %s -> %s:%s rc=%s %ss%s\n' "$(date '+%F %T')" "$MACHINE" "$HUB" "$target" "$rc" \
   "$(( $(date +%s) - t0 ))" "${DRY:+ (dry run)}"
+# a list that was emptied on purpose needs its mark no more, once a push without it went well
+if [ $rc -eq 0 ] && [ -z "$DRY" ]; then for m in $UNMARK; do rm -f "$MARKS/$m"; done; fi
 exit $rc
