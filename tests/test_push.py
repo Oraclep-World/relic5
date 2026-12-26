@@ -471,3 +471,56 @@ def test_a_part_replaced_between_the_two_reads(env, tmp_path):
     assert r.returncode == 0, r.stderr
     assert not new.exists()                                   # it really was replaced in between
     assert pq.read_table(hub / "relic5/parts/m5/text/2026-10.parquet").column("text").to_pylist() == ["keep"]
+
+
+def test_a_listed_message_with_a_new_key_in_a_replaced_part_refuses(env, tmp_path):
+    """Found in the first look, under another key in the read that is written: that is not found, so nothing is sent."""
+    import sys
+    import pyarrow as pa, pyarrow.parquet as pq
+    src, hub, e = env
+    a, k, k2 = "11111111-2222-3333-4444-555555555555", "a1" * 16, "b2" * 16
+    (src / "tools/2026-10.parquet").unlink()
+    new, ex, site = tmp_path / "new.parquet", tmp_path / "rows.txt", tmp_path / "site"
+    for key, to in ((k, src / "text/2026-10.parquet"), (k2, new)):
+        pq.write_table(pa.table({"sid": [a], "msgkey": [key], "cat": ["x"], "text": ["bad"]}), to)
+    ex.write_text(f"{a} {k}\n")
+    site.mkdir()
+    (site / "sitecustomize.py").write_text(
+        "import os, pyarrow.parquet as pq\n"
+        "real = pq.read_table\n"
+        "def read_table(p, *a, **kw):\n"
+        "    t = real(p, *a, **kw)\n"
+        f"    if kw.get('columns') and os.path.exists({str(new)!r}): os.replace({str(new)!r}, p)\n"
+        "    return t\n"
+        "pq.read_table = read_table\n")
+    r = push(dict(e, HOME=str(tmp_path / "me"), RELIC5_CONFIG="0", RELIC5_SCAN=str(tmp_path / "scan"), RELIC5_EXCLUDE_ROWS_FILE=str(ex),
+                  PYTHONPATH=str(site), RELIC5_PY=os.environ.get("RELIC5_PY", sys.executable)))
+    assert not new.exists() and r.returncode == 1 and "1 of 1 listed rows are in no part" in r.stderr, r.stderr
+    assert not (hub / "relic5/parts/m5/text/2026-10.parquet").exists()
+
+
+def test_a_part_without_rows_is_no_trouble_for_a_row_list(env, tmp_path):
+    import pyarrow as pa, pyarrow.parquet as pq
+    src, hub, e = env
+    a, k = "11111111-2222-3333-4444-555555555555", "a1" * 16
+    t = pa.table({"sid": [a], "msgkey": [k], "cat": ["x"], "text": ["bad"]})
+    pq.write_table(t, src / "text/2026-10.parquet")
+    pq.write_table(t.slice(0, 0), src / "tools/2026-10.parquet")
+    ex = tmp_path / "rows.txt"
+    ex.write_text(f"{a} {k}\n")
+    r = push(dict(e, HOME=str(tmp_path / "me"), RELIC5_CONFIG="0", RELIC5_SCAN=str(tmp_path / "scan"), RELIC5_EXCLUDE_ROWS_FILE=str(ex)))
+    assert r.returncode == 0, r.stderr
+    assert pq.read_table(hub / "relic5/parts/m5/tools/2026-10.parquet").num_rows == 0
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root enters every folder")
+def test_a_mark_that_cannot_be_looked_for_refuses(env, tmp_path):
+    """The list gone and the stage folder closed: "no mark" would be a guess."""
+    src, hub, e = env
+    shut = tmp_path / "shut"
+    (shut / "stage").mkdir(parents=True)
+    shut.chmod(0)
+    r = push(dict(e, RELIC5_PRIVATE_STAGE=str(shut / "stage")))
+    shut.chmod(0o700)
+    assert r.returncode == 2 and "cannot look into" in r.stderr
+    assert not (hub / "relic5/parts/m5/text/2026-10.parquet").exists()

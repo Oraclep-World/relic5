@@ -69,12 +69,16 @@ EXFILE="${RELIC5_EXCLUDE_SESSIONS_FILE:-$HOME/.config/relic5/exclude-sessions.tx
 ROWFILE="${RELIC5_EXCLUDE_ROWS_FILE:-$HOME/.config/relic5/exclude-rows.txt}"
 CR=$(printf '\r')
 UUID='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+# can_look <folder> <what for>: "not there" is an answer only if we could look: the first thing that exists on the way up
+# must be a folder we can enter
+can_look() {
+  d=$1
+  while [ ! -e "$d" ] && [ ! -L "$d" ]; do d=$(dirname "$d"); done
+  [ -d "$d" ] && [ -x "$d" ] || { echo "refuse: cannot look into $d for the $2" >&2; return 2; }
+}
 # read_list <name> <file> <pattern of a line> <a line in words>: the clean lines, or why not (then the push ends)
 read_list() {
-  # "no list" is an answer only if we could look: the first thing that exists on the way up must be a folder we can enter
-  d=$(dirname "$2")
-  while [ ! -e "$d" ] && [ ! -L "$d" ]; do d=$(dirname "$d"); done
-  [ -d "$d" ] && [ -x "$d" ] || { echo "refuse: cannot look into $d for the $1 file" >&2; return 2; }
+  can_look "$(dirname "$2")" "$1 file" || return 2
   [ -e "$2" ] || [ -L "$2" ] || return 0   # a dead link is a list that cannot be read, not "no list"
   # 0 bytes is what a full disk leaves of a file: nothing listed = a file with one comment line
   [ -r "$2" ] && [ -f "$2" ] && [ -s "$2" ] || { echo "refuse: $1 file $2 is empty or cannot be read (nothing to leave out = one comment line)" >&2; return 2; }
@@ -97,6 +101,7 @@ PSTAGE="${RELIC5_PRIVATE_STAGE:-$HOME/.cache/relic5/push-filtered}"
 # A list that was there and is gone is not "nothing listed": refuse. To take the last line off, leave one comment line.
 # keep_mark <name> <file> <what it lists> <mark>
 keep_mark() {
+  can_look "$PSTAGE" "mark of the $1 file" || return 2
   if [ -n "$3" ]; then { mkdir -p "$PSTAGE" && : > "$PSTAGE/$4"; } || { echo "refuse: cannot write in $PSTAGE" >&2; return 2; }
   elif [ -e "$2" ]; then [ -n "$DRY" ] || rm -f "$PSTAGE/$4" || :   # a dry run never takes the mark away (it may set it)
   elif [ -e "$PSTAGE/$4" ]; then echo "refuse: the $1 file $2 is gone, the last push had one (nothing to leave out any more = a file with one comment line)" >&2; return 2
@@ -183,7 +188,7 @@ def private_rows(t):
     if excluded and "sid" in t.schema.names:
         m = pc.is_in(pc.fill_null(t["sid"].cast(pa.string()), ""), value_set=pa.array(excluded, pa.string()))
     if not private:
-        return m if m is not None else pa.array([False] * t.num_rows)
+        return m if m is not None else pa.array([False] * t.num_rows, pa.bool_())
     if "cat" not in t.schema.names:
         raise SystemExit(f"no cat column: cannot filter private rows")
     cat = pc.fill_null(t["cat"].cast(pa.string()), "")
@@ -212,8 +217,9 @@ def filt(a, b, stream=False):
         if not {"sid", "msgkey"} <= set(pq.read_schema(a).names):
             raise SystemExit("no sid or msgkey column: cannot filter single rows")
         here, seen = row_mask(pq.read_table(a, columns=["sid", "msgkey"]))
-        found.update(seen)
     if os.path.exists(b) and old == sig:
+        if here is not None:
+            found.update(seen)
         return 0
     t = pq.read_table(a)
     m = private_rows(t)
