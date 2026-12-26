@@ -91,6 +91,11 @@ if [ -e "$ROWFILE" ]; then
 fi
 FILTER="$PRIVATE$EXCLUDE$EXROWS"   # not empty = send the filtered copies
 PSTAGE="${RELIC5_PRIVATE_STAGE:-$HOME/.cache/relic5/push-filtered}"
+# A row list that was there and is gone is not "nothing listed": refuse. To take the last row off, empty the list, keep the file.
+if [ -n "$EXROWS" ]; then { mkdir -p "$PSTAGE" && : > "$PSTAGE/.had-rows"; } || { echo "refuse: cannot write in $PSTAGE" >&2; exit 2; }
+elif [ -e "$ROWFILE" ]; then rm -f "$PSTAGE/.had-rows"
+elif [ -e "$PSTAGE/.had-rows" ]; then echo "refuse: the exclude-rows file $ROWFILE is gone, the last push had one (nothing to leave out any more? keep an empty file)" >&2; exit 2
+fi
 
 case "$MACHINE" in *[!a-z0-9-]*|"") echo "bad machine name: '$MACHINE'" >&2; exit 2;; esac
 [ -d "$SRC" ] || { echo "no $SRC" >&2; exit 2; }

@@ -334,10 +334,17 @@ def test_excluded_rows_never_leave_the_machine(env, tmp_path):
     sess.write_text(a + "\n")
     assert push(dict(e, RELIC5_EXCLUDE_SESSIONS_FILE=str(sess))).returncode == 0
     assert got("text/2026-10.parquet") == ["other chat", "no key"]
+    # the list is gone: refused, the row does not come back by itself
+    ex.rename(tmp_path / "moved")
+    r = push(e)
+    assert r.returncode == 2 and "is gone" in r.stderr
+    assert got("text/2026-09.parquet") == []
     # taken off the list: the row comes back
     ex.write_text("# nobody\n")
     assert push(e).returncode == 0
     assert got("text/2026-10.parquet")[:2] == ["bad 0", "bad 1"] and got("text/2026-09.parquet") == ["old month"]
+    ex.unlink()
+    assert push(e).returncode == 0                       # an emptied list may go
     # refuse, and send nothing: a row that is nowhere (first push and with a warm stage), bad lines, unreadable
     ex.write_text(f"{a} {k1}\n{a} {'d4' * 16}\n")
     for _ in range(2):

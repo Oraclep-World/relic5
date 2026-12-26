@@ -32,7 +32,7 @@ Also fixed (found while running it on `main`):
 - The CLI (`relic5 search`, `status`, ...) needed `~/.config/relic5/token` even against a loopback hub. A missing token
   file is now fine when `RELIC5_URL` is loopback; the hub's loopback door needs none.
 - `bin/relic5-push`: new `RELIC5_MEMORY=0` switch to skip copying `~/.claude*/projects/*/memory` notes (default is unchanged: on).
-- `bin/relic5-push`: two lists of what stays out of the hub, one per line: whole sessions (`exclude-sessions.txt`, a session uuid) and single messages (`exclude-rows.txt`, `<session uuid> <msgkey>`). A list that is there but unreadable or malformed, or a listed message that no part holds, refuses the push.
+- `bin/relic5-push`: two lists of what stays out of the hub, one per line: whole sessions (`exclude-sessions.txt`, a session uuid) and single messages (`exclude-rows.txt`, `<session uuid> <msgkey>`). A list that is there but unreadable or malformed, a listed message that no part holds, or a row list that was there at the last push and is gone, refuses the push (nothing to leave out any more = keep an empty file).
 
 Vectors on our GPU are issue #4: see "Meaning search (vectors) on the RTX 4060" below.
 
@@ -60,7 +60,7 @@ All optional; the defaults are ours.
 | `RELIC5_S3_ENDPOINT` | `http://127.0.0.1:9200` | S3 hub / offsite endpoint (offsite is off unless set) |
 | `RELIC5_RELIC4` | empty | relic4 checkout for the (disabled) gb300 engine |
 | `RELIC5_MEMORY`, `RELIC5_CONFIG`, `RELIC5_GIT` | `1` | set `0` to skip memory notes / config files / git commits in `bin/relic5-push` |
-| `RELIC5_EXCLUDE_SESSIONS_FILE`, `RELIC5_EXCLUDE_ROWS_FILE` | `~/.config/relic5/exclude-sessions.txt`, `~/.config/relic5/exclude-rows.txt` | the two lists of `bin/relic5-push`; a missing file = nothing left out |
+| `RELIC5_EXCLUDE_SESSIONS_FILE`, `RELIC5_EXCLUDE_ROWS_FILE` | `~/.config/relic5/exclude-sessions.txt`, `~/.config/relic5/exclude-rows.txt` | the two lists of `bin/relic5-push`; no file = nothing left out |
 
 ## Run it on `main` (no vectors)
 
