@@ -889,3 +889,62 @@ def test_which_repo_a_folder_belongs_to(env, tmp_path):
     shutil.rmtree(org / "wt-11")
     got, err = sent(RELIC5_GIT_SKIP="open")
     assert got == ["widget"] and "no repo here" not in err
+
+
+def test_ways_a_private_log_could_go_under_another_name(env, tmp_path):
+    """Each folder below holds the commits of books-private; only `open` and what is its own may go."""
+    import shutil
+    src, hub, e = env
+    root, fb, cache, away = tmp_path / "ghq", tmp_path / "fakebin", tmp_path / "gitcache", tmp_path / "away"
+    org = root / "github.com/acme"
+    git = lambda *a: subprocess.run(["git", "-c", "user.name=N", "-c", "user.email=n@x", *map(str, a)], check=True, capture_output=True)
+    for p, msg in ((away / "books-private", "SECRET"), (org / "open", "fine")):
+        p.mkdir(parents=True)
+        git("-C", p, "init", "-q")
+        git("-C", p, "commit", "-q", "--allow-empty", "-m", msg)
+    books = away / "books-private"
+    git("clone", "-q", org / "open", org / "two-remotes")
+    git("-C", org / "two-remotes", "remote", "add", "old", books)
+    git("-C", org / "two-remotes", "fetch", "-q", "old")
+    git("clone", "-q", f"{books}/.git", org / "ends-in-git")
+    git("clone", "-q", books, org / "ends-in-slashes")
+    git("-C", org / "ends-in-slashes", "remote", "set-url", "origin", "host:acme/books-private//")
+    git("-C", books, "worktree", "add", "-q", away / "wt", "-b", "wt")
+    git("clone", "-q", away / "wt", org / "of-a-worktree")
+    (fb / "ghq").write_text(f"#!/bin/sh\n[ \"$1\" = root ] && echo {root} && exit 0\nls -d {org}/* {tmp_path}/root2/*/*/* 2>/dev/null\n")
+    (fb / "ghq").chmod(0o755)
+    e = dict(e, RELIC5_GIT="1", RELIC5_GIT_CACHE=str(cache), RELIC5_CONFIG="0")
+    def sent(every="0", **kw):
+        shutil.rmtree(hub / "relic5", ignore_errors=True)
+        r = push(dict(e, RELIC5_GIT_EVERY=every, **kw))
+        assert r.returncode == 0, r.stderr
+        logs = {p.stem: p.read_text() for p in (hub / "relic5/parts/m5/git").rglob("*.log")}
+        assert not [n for n, t in logs.items() if "SECRET" in t], sorted(logs)
+        return sorted(logs), r.stderr
+    everything = e | {"RELIC5_GIT_SEND_PRIVATE": "1", "RELIC5_GIT_EVERY": "0"}
+    assert push(everything).returncode == 0                   # known-bad: all of them do hold it, and are in the cache now
+    held = sorted(p.stem for p in (hub / "relic5/parts/m5/git").rglob("*.log") if "SECRET" in p.read_text())
+    assert held == ["ends-in-git", "ends-in-slashes", "of-a-worktree", "two-remotes"]
+    for every in ("3600", "0"):
+        assert sent(every)[0] == ["open"]
+        assert sent(every, GIT_DIR=str(org / "open/.git"))[0] == ["open"]
+    # the folder name used again inside the hour: what goes is the log of the repo that stands there now
+    shutil.rmtree(org / "ends-in-git")
+    git("clone", "-q", org / "open", org / "ends-in-git")
+    assert sent("3600")[0] == ["ends-in-git", "open"]
+    # a name that is a pattern takes no other log along
+    git("clone", "-q", org / "open", org / "of*")
+    assert sent("3600")[0] == ["ends-in-git", "of*", "open"]
+    # a second ghq root goes too
+    (tmp_path / "root2/github.com/acme").mkdir(parents=True)
+    git("clone", "-q", org / "open", tmp_path / "root2/github.com/acme/second")
+    assert "second" in sent("0")[0]
+    # a git that does not know the flag prints it back and says it went well
+    real = shutil.which("git")
+    (fb / "git").write_text(f"""#!/bin/sh
+for a; do [ "$a" = --path-format=absolute ] && printf '%s\\n.git\\n' "$a" && exit 0; done
+exec {real} "$@"
+""")
+    (fb / "git").chmod(0o755)
+    got, err = sent("3600")
+    assert got == [] and "git cannot say" in err

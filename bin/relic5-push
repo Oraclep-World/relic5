@@ -580,60 +580,76 @@ fi
 git_skip() {   # the repo's name against each pattern; noglob: a pattern is not a list of the files here
   set -f; for p in $GSKIP; do case "$1" in $p) set +f; return 0;; esac; done; set +f; return 1
 }
+# Every name a folder's log goes by: the repo git says it belongs to, and each of its remotes (git log --all holds what was
+# fetched from any of them); a remote that is a folder here is asked in turn. First line: git's directory, whole.
+names_of() {
+  local d u; d=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 1
+  case "$d" in /*) ;; *) return 1;; esac   # git before 2.31 prints the flag back and says it went well
+  printf '%s\n' "$d"; case "${d##*/}" in .git|.bare) d=${d%/*};; esac; d=${d##*/}; printf '%s\n' "${d%.git}"
+  git -C "$1" config --get-regexp '^remote\..*\.(url|pushurl)$' 2>/dev/null | while read -r _ u; do
+    while case "$u" in */) :;; *) false;; esac; do u=${u%/}; done; u=${u%/.git}; u=${u%/.bare}
+    d=${u##*[/:]}; printf '%s\n' "${d%.git}"
+    case "$u" in /*) [ "${2:-0}" -ge 3 ] || [ ! -d "$u" ] || names_of "$u" $(( ${2:-0} + 1 )) | sed 1d;; esac
+  done; return 0
+}
 GITC="${RELIC5_GIT_CACHE:-$HOME/.cache/relic5/git}"
 if [ "${RELIC5_GIT:-1}" != 0 ] && command -v ghq >/dev/null 2>&1; then
   mkdir -p "$GITC"
+  unset $(git rev-parse --local-env-vars)   # GIT_DIR from a hook would answer for every folder
   # GNU first: on Linux `stat -f` is filesystem info and exits 0, so BSD-first fed that into $(( )) (white, 2026-10-24 20:09)
   age=$(( $(date +%s) - $(stat -c %Y "$GITC/.stamp" 2>/dev/null || stat -f %m "$GITC/.stamp" 2>/dev/null || echo 0) ))
   groot=$(ghq root); due=""; [ "$age" -ge "${RELIC5_GIT_EVERY:-3600}" ] && due=1
   # Asked for every folder before each send: may its log go? What goes is a list, so a log left from an older push, of a
   # folder that is gone or was renamed, stays where it is.
-  : > "$GITC/.names"; : > "$GITC/.send"
+  : > "$GITC/.names.$$"; : > "$GITC/.send.$$"
   ghq list -p | while IFS= read -r repo; do
     rel=${repo#"$groot"/}
     case "$rel" in _*|.*) continue;; esac   # _archive/, .rescue-husks-*/: copies of repos listed again under their host
     # always <host>/<org>/<repo>: mba's ghq root is ~/Code/github.com, so its list has no host
     case "$rel" in *.*/*/*) ;; */*) case "$groot" in */*.*) rel="${groot##*/}/$rel";; esac;; esac
     # The folder's name is not enough: git log --all in a worktree is the whole log of the repo it belongs to, and a clone
-    # may lie under any name. So three names count: the folder's, the repo's that git names, the one of its origin.
-    real=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && [ -n "$real" ] ||
-      { echo "git log of $rel stays home: git cannot say which repo it belongs to" >&2; continue; }
-    case "${real##*/}" in .*) real=${real%/*};; esac; real=${real##*/}
-    url=$(git -C "$repo" config --get remote.origin.url 2>/dev/null); url=${url%/}; url=${url##*[/:]}
+    # may lie under any name. So these names count: the folder's, the repo's that git names, and those of its remotes.
+    names=$(names_of "$repo") || { echo "git log of $rel stays home: git cannot say which repo it belongs to" >&2; continue; }
     stay=""
-    for n in "${rel##*/}" "${real%.git}" "${url%.git}"; do
+    while IFS= read -r n; do
       [ -n "$n" ] || continue
-      printf '%s\n' "$n" >> "$GITC/.names"
+      printf '%s\n' "$n" >> "$GITC/.names.$$"
       case " $PRIVATE " in *" $n "*) stay=1;; esac
       git_skip "$n" && stay=1
-    done
+    done <<EOF
+${rel##*/}
+$(printf '%s\n' "$names" | sed 1d)
+EOF
     [ -z "$stay" ] || continue
     out="$GITC/$rel.log"
-    if [ -n "$due" ]; then
+    # whose log lies in the cache: another repo may have stood at this path when it was read
+    who=$({ printf '%s\n' "$names"; ls -di "$(printf '%s\n' "$names" | sed 1q)"; } 2>/dev/null | cksum)
+    if [ -n "$due" ] || [ "$(cat "$out.who" 2>/dev/null)" != "$who" ]; then
       refs=$(git -C "$repo" for-each-ref --format='%(objectname)' 2>/dev/null | cksum)
-      if [ ! -f "$out" ] || [ "$(cat "$out.refs" 2>/dev/null)" != "$refs" ]; then
+      if [ ! -f "$out" ] || [ "$(cat "$out.refs" 2>/dev/null)" != "$refs" ] || [ "$(cat "$out.who" 2>/dev/null)" != "$who" ]; then
         mkdir -p "$(dirname "$out")"
         if git -C "$repo" log --all --no-merges --format='%H%x1f%aI%x1f%cI%x1f%an%x1f%ae%x1f%s%x1f%b%x1e' > "$out.tmp" 2>/dev/null; then
-          mv "$out.tmp" "$out" && printf '%s\n' "$refs" > "$out.refs"
+          mv "$out.tmp" "$out" && printf '%s\n' "$refs" > "$out.refs" && printf '%s\n' "$who" > "$out.who"
         else
-          rm -f "$out.tmp"   # no commits yet, or not a repo
+          rm -f "$out.tmp"; continue   # no commits yet, or not a repo
         fi
       fi
     fi
-    [ ! -f "$out" ] || printf '/%s.log\n' "$rel" >> "$GITC/.send"
+    [ ! -f "$out" ] || printf '/%s.log\n' "${rel#/}" | sed 's/[][*?\\]/\\&/g' >> "$GITC/.send.$$"
   done
   [ -z "$due" ] || touch "$GITC/.stamp"
   set -f   # a name that keeps nothing home is most likely a slip
   for p in ${RELIC5_GIT_SKIP:-}; do
-    while IFS= read -r n; do case "$n" in $p) continue 2;; esac; done < "$GITC/.names"
+    while IFS= read -r n; do case "$n" in $p) continue 2;; esac; done < "$GITC/.names.$$"
     echo "warning: RELIC5_GIT_SKIP: no repo here is called '$p' (capitals count)" >&2
   done
   set +f
   if [ -n "$DRY" ] || on_hub "mkdir -p '$target/git'"; then
-    out=$(rsync -a $DRY --timeout=120 --stats --prune-empty-dirs --exclude='.*' --include='*/' --include-from="$GITC/.send" --exclude='*' "$GITC/" "$R$target/git/" 2>&1) \
+    out=$(rsync -a $DRY --timeout=120 --stats --prune-empty-dirs --exclude='.*' --include='*/' --include-from="$GITC/.send.$$" --exclude='*' "$GITC/" "$R$target/git/" 2>&1) \
       || { echo "$out" >&2; rc=1; }
     report git "$out"
   fi
+  rm -f "$GITC/.names.$$" "$GITC/.send.$$"
 fi
 # Discord backups, text only (relic5 discord.py makes them the "discord" layer, kept off the public MCP): the servers
 # neo's ~/.maw/atlas-blobs/manifest.json marks verified, one ~/.cache/relic5/discord/<guild>.jsonl.gz each
