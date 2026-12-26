@@ -757,3 +757,28 @@ def test_a_slow_push_leaves_the_mark_of_a_later_one(env, tmp_path, name):
     fake.unlink()
     assert push(e).returncode == 0
     assert not mark.exists()                                  # nobody in between: it goes
+
+
+def test_the_log_of_a_repo_named_private_stays_home(env, tmp_path):
+    """By its name, also when it was read by an older push; the setting names others, or none."""
+    src, hub, e = env
+    root, fb, cache = tmp_path / "ghq", tmp_path / "fakebin", tmp_path / "gitcache"
+    names = ["widget", "acme-books-private", "Private-notes", "privet"]
+    for n in names:
+        repo = root / "github.com/acme" / n
+        repo.mkdir(parents=True)
+        for a in (["init", "-q"], ["-c", "user.name=N", "-c", "user.email=n@x", "commit", "-q", "--allow-empty", "-m", "one"]):
+            subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True)
+    (fb / "ghq").write_text(f"#!/bin/sh\n[ \"$1\" = root ] && echo {root} && exit 0\nls -d {root}/github.com/acme/*\n")
+    (fb / "ghq").chmod(0o755)
+    e = dict(e, RELIC5_GIT="1", RELIC5_GIT_CACHE=str(cache), RELIC5_GIT_EVERY="0")
+    def sent(**kw):
+        subprocess.run(["rm", "-rf", str(hub / "relic5")], check=True)
+        # in a folder with a file that a careless * would turn the pattern into
+        r = subprocess.run([os.path.join(REPO, "bin/relic5-push")], env=dict(e, **kw), capture_output=True, text=True, cwd=root / "github.com/acme")
+        assert r.returncode == 0, r.stderr
+        return sorted(p.stem for p in (hub / "relic5/parts/m5/git").rglob("*.log"))
+    assert sent() == ["privet", "widget"] and not list(cache.rglob("*rivate*"))
+    assert sent(RELIC5_GIT_SKIP="") == sorted(names)
+    assert sent() == ["privet", "widget"]                     # the older logs still lie in the cache
+    assert sent(RELIC5_GIT_SKIP="wid* privet") == ["Private-notes", "acme-books-private"]

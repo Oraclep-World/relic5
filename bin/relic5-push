@@ -571,6 +571,11 @@ fi
 # transcripts after 30 days by default). One `git log --all` per repo of `ghq list` -> parts/<machine>/git/<host>/<org>/<repo>.log,
 # fields split by 0x1f, commits by 0x1e. Re-read at most every RELIC5_GIT_EVERY seconds (default 3600), and a repo only
 # when its refs moved, so a push between costs nothing. RELIC5_GIT=0 turns it off.
+# RELIC5_GIT_SKIP: repo names whose log stays home, blanks between, * allowed; by default every repo with "private" in its name.
+GSKIP="${RELIC5_GIT_SKIP-*[Pp][Rr][Ii][Vv][Aa][Tt][Ee]*}"
+git_skip() {   # the repo's name against each pattern; noglob: a pattern is not a list of the files here
+  set -f; for p in $GSKIP; do case "$1" in $p) set +f; return 0;; esac; done; set +f; return 1
+}
 GITC="${RELIC5_GIT_CACHE:-$HOME/.cache/relic5/git}"
 if [ "${RELIC5_GIT:-1}" != 0 ] && command -v ghq >/dev/null 2>&1; then
   mkdir -p "$GITC"
@@ -581,6 +586,7 @@ if [ "${RELIC5_GIT:-1}" != 0 ] && command -v ghq >/dev/null 2>&1; then
     ghq list -p | while IFS= read -r repo; do
       rel=${repo#"$groot"/}
       case " $PRIVATE " in *" ${rel##*/} "*) continue;; esac   # a private repo: its log stays home
+      git_skip "${rel##*/}" && continue
       case "$rel" in _*|.*) continue;; esac   # _archive/, .rescue-husks-*/: copies of repos listed again under their host
       # always <host>/<org>/<repo>: mba's ghq root is ~/Code/github.com, so its list has no host
       case "$rel" in *.*/*/*) ;; */*) case "$groot" in */*.*) rel="${groot##*/}/$rel";; esac;; esac
@@ -596,12 +602,13 @@ if [ "${RELIC5_GIT:-1}" != 0 ] && command -v ghq >/dev/null 2>&1; then
     done
     touch "$GITC/.stamp"
   fi
-  GEXCL=""; for p in $PRIVATE; do GEXCL="$GEXCL --exclude=$p.log"; done
+  set -f; GEXCL=""; for p in $PRIVATE $GSKIP; do GEXCL="$GEXCL --exclude=$p.log"; done   # also a log read before
   if [ -n "$DRY" ] || on_hub "mkdir -p '$target/git'"; then
     out=$(rsync -a $DRY --timeout=120 --stats --exclude='.*' --exclude='*.refs' --exclude='*.tmp' $GEXCL "$GITC/" "$R$target/git/" 2>&1) \
       || { echo "$out" >&2; rc=1; }
     report git "$out"
   fi
+  set +f
 fi
 # Discord backups, text only (relic5 discord.py makes them the "discord" layer, kept off the public MCP): the servers
 # neo's ~/.maw/atlas-blobs/manifest.json marks verified, one ~/.cache/relic5/discord/<guild>.jsonl.gz each
