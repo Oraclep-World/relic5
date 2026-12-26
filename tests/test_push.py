@@ -26,7 +26,9 @@ def env(tmp_path):
     e = dict(os.environ, PATH=f"{fb}:{os.environ['PATH']}", FAKE_HUB_HOME=str(hub), RELIC5_SRC=str(src),
              RELIC5_HUB="hub", RELIC5_MACHINE="m5", RELIC5_GIT="0",
              RELIC5_NEW_MACHINE="1", RELIC5_MACHINE_FILE=str(tmp_path / "no-name-file"),
-             RELIC5_EXCLUDE_SESSIONS_FILE=str(tmp_path / "no-exclude-file"))   # never read the real exclude list   # never walk this machine's real ghq tree
+             RELIC5_EXCLUDE_SESSIONS_FILE=str(tmp_path / "no-exclude-file"),
+             RELIC5_EXCLUDE_ROWS_FILE=str(tmp_path / "no-rows-file"),
+             RELIC5_PRIVATE_STAGE=str(tmp_path / "own-stage"))   # never this machine's cache folder   # never read the real exclude list   # never walk this machine's real ghq tree
     return src, hub, e
 
 
@@ -293,3 +295,175 @@ def test_excluded_session_never_leaves_the_machine(env, tmp_path):
     if os.geteuid() != 0:
         assert push(e).returncode == 2
     ex.chmod(0o644)
+
+
+def test_excluded_rows_never_leave_the_machine(env, tmp_path):
+    """A listed message is dropped with all its chunks from every stream; the rest of its chat, and the same key in
+    another chat, stay. A bad file, a part without keys or a row that is nowhere refuses the push. Made-up data."""
+    import pyarrow as pa, pyarrow.parquet as pq
+    src, hub, e = env
+    a, b = "11111111-2222-3333-4444-555555555555", "99999999-8888-7777-6666-555555555555"
+    k1, k2, k3 = "a1" * 16, "b2" * 16, "c3" * 16
+    def part(stream, rows, month="2026-10"):
+        pq.write_table(pa.table({"sid": [r[0] for r in rows], "msgkey": [r[1] for r in rows], "chunk": [r[2] for r in rows],
+                                 "cat": ["x-b-oracle"] * len(rows), "text": [r[3] for r in rows]}), src / stream / f"{month}.parquet")
+    part("text", [(a, k1, 0, "bad 0"), (a, k1, 1, "bad 1"), (a, k2, 0, "keep"), (b, k1, 0, "other chat"), (None, None, 0, "no key")])
+    part("text", [(a, k3, 0, "old month")], "2026-09")
+    part("tools", [(a, k1, 0, "bad tool"), (b, k3, 0, "tool")])
+    scan = tmp_path / "scan"
+    (scan / "meta").mkdir(parents=True)
+    pq.write_table(pa.table({"sid": [a, b], "cat": ["x-b-oracle", "x-b-oracle"]}), scan / "meta/sessions.parquet")
+    ex = tmp_path / "rows.txt"
+    ex.write_text(f"# synthetic\n\n  {a.upper()}\t{k1.upper()}  # note\r\n")
+    e = dict(e, HOME=str(tmp_path / "me"), RELIC5_CONFIG="0", RELIC5_SCAN=str(scan), RELIC5_PRIVATE_STAGE=str(tmp_path / "stage"),
+             RELIC5_EXCLUDE_ROWS_FILE=str(ex))
+    base = hub / "relic5/parts/m5"
+    def got(name): return pq.read_table(base / name).column("text").to_pylist()
+    r = push(e)
+    assert r.returncode == 0, r.stderr
+    assert got("text/2026-10.parquet") == ["keep", "other chat", "no key"] and got("tools/2026-10.parquet") == ["tool"]
+    assert got("text/2026-09.parquet") == ["old month"]
+    assert pq.read_table(base / "meta/sessions.parquet").column("sid").to_pylist() == [a, b]   # the chat itself stays
+    assert "excluded-rows: 1 (rows dropped this push: 3)" in r.stdout and k1 not in r.stdout + r.stderr
+    assert push(e).returncode == 0                       # the reused stage copy still finds the row
+    # one more row, in a month that was sent before: its copy is made anew and sent
+    ex.write_text(f"{a} {k1}\n{a} {k3}\n")
+    assert push(e).returncode == 0
+    assert got("text/2026-09.parquet") == []
+    # with the session list: either drops the row, and a listed row of a listed session is still found
+    sess = tmp_path / "ex.txt"
+    sess.write_text(a + "\n")
+    assert push(dict(e, RELIC5_EXCLUDE_SESSIONS_FILE=str(sess))).returncode == 0
+    assert got("text/2026-10.parquet") == ["other chat", "no key"]
+    # the list is gone: refused, the row does not come back by itself
+    ex.rename(tmp_path / "moved")
+    r = push(e)
+    assert r.returncode == 2 and "is gone" in r.stderr
+    assert got("text/2026-09.parquet") == []
+    # taken off the list: the row comes back
+    ex.write_text("# nobody\n")
+    assert push(e).returncode == 0
+    assert got("text/2026-10.parquet")[:2] == ["bad 0", "bad 1"] and got("text/2026-09.parquet") == ["old month"]
+    ex.unlink()
+    assert push(e).returncode == 0                       # an emptied list may go
+    # refuse, and send nothing: a row that is nowhere (first push and with a warm stage), bad lines, unreadable
+    ex.write_text(f"{a} {k1}\n{a} {'d4' * 16}\n")
+    for _ in range(2):
+        r = push(e)
+        assert r.returncode == 1 and "1 of 2 listed rows are in no part" in r.stderr and "d4d4" not in r.stderr
+    assert got("text/2026-10.parquet")[0] == "bad 0"
+    for line in (a, k1, f"{a} {k1[:-1]}", f"{a} {k1} x", f"{a}:{k1}"):
+        ex.write_text(line + "\n")
+        assert push(e).returncode == 2, line
+    ex.write_text(f"{a} {k1}\n")
+    ex.chmod(0)
+    if os.geteuid() != 0:
+        assert push(e).returncode == 2
+    ex.chmod(0o644)
+    # a part without message keys cannot be filtered by row
+    pq.write_table(pa.table({"sid": [a], "cat": ["x-b-oracle"], "text": ["x"]}), src / "tools/2026-10.parquet")
+    r = push(e)
+    assert r.returncode == 1 and "cannot filter single rows" in r.stderr
+
+
+def test_a_row_list_that_cannot_be_trusted_sends_nothing(env, tmp_path):
+    """Each way in which a list is there but does not say what it should: refused at a FIRST push, no message on the hub."""
+    import pyarrow as pa, pyarrow.parquet as pq
+    src, hub, e = env
+    a, k = "11111111-2222-3333-4444-555555555555", "a1" * 16
+    (src / "tools/2026-10.parquet").unlink()
+    pq.write_table(pa.table({"sid": [a, a], "msgkey": [k, "b2" * 16], "cat": ["x", "x"], "text": ["bad", "keep"]}), src / "text/2026-10.parquet")
+    lists = tmp_path / "lists"
+    lists.mkdir()
+    ex = lists / "rows.txt"
+    e = dict(e, HOME=str(tmp_path / "me"), RELIC5_CONFIG="0", RELIC5_SCAN=str(tmp_path / "scan"), RELIC5_EXCLUDE_ROWS_FILE=str(ex))
+    part = hub / "relic5/parts/m5/text/2026-10.parquet"
+    def refused(why):
+        r = push(e)
+        assert r.returncode == 2 and why in r.stderr and not part.exists(), (why, r.returncode, r.stderr)
+    ex.symlink_to(tmp_path / "nowhere")
+    refused("empty or cannot be read")
+    ex.unlink()
+    ex.write_text("")
+    refused("empty or cannot be read")
+    ex.write_bytes(f"# old line ends\r{a} {k}\r".encode())
+    refused("carriage return")
+    ex.write_text(f"{a} {k}\n")
+    ex.write_bytes(b"\0" * 70)                             # what a crash can leave: the right size, all zeros
+    refused("NUL bytes")
+    ex.write_bytes(b"# mine\n" + b"\0" * 70)
+    refused("NUL bytes")
+    # the list cannot be looked for: on the way up stands no folder that can be entered
+    away = tmp_path / "away"
+    (tmp_path / "deadlink").symlink_to(tmp_path / "nowhere")
+    away.write_text("a file")
+    here = e["RELIC5_EXCLUDE_ROWS_FILE"]
+    for where in (tmp_path / "deadlink/rows.txt", tmp_path / "deadlink/deeper/rows.txt", away / "rows.txt"):
+        e["RELIC5_EXCLUDE_ROWS_FILE"] = str(where)
+        refused("cannot look into")
+    e["RELIC5_EXCLUDE_ROWS_FILE"] = here
+    ex.write_text(f"{a} {k}\n")
+    if os.geteuid() != 0:
+        lists.chmod(0o600)
+        refused("cannot look into")
+        (lists / "sub").mkdir() if os.access(lists, os.X_OK) else None
+        e["RELIC5_EXCLUDE_ROWS_FILE"] = str(lists / "sub/rows.txt")
+        refused("cannot look into")                          # closed further up
+        e["RELIC5_EXCLUDE_ROWS_FILE"] = here
+        lists.chmod(0o700)
+    assert push(e).returncode == 0 and pq.read_table(part).column("text").to_pylist() == ["keep"]
+    # the list emptied, then only a dry run, then the list gone: still refused
+    ex.write_text("# nobody\n")
+    assert push(e, "-n").returncode == 0
+    ex.unlink()
+    r = push(e)
+    assert r.returncode == 2 and "is gone" in r.stderr
+    assert pq.read_table(part).column("text").to_pylist() == ["keep"]
+
+
+def test_the_first_list_after_an_unfiltered_push_is_sent(env, tmp_path):
+    """The filtered copy must not look like the file the hub has: rsync skips on equal size and time."""
+    import pyarrow as pa, pyarrow.parquet as pq
+    src, hub, e = env
+    a, k = "11111111-2222-3333-4444-555555555555", "a1" * 16
+    (src / "tools/2026-10.parquet").unlink()
+    f = src / "text/2026-10.parquet"
+    pq.write_table(pa.table({"sid": [a, a], "msgkey": [k, "b2" * 16], "cat": ["x", "x"], "text": ["bad", "keep"]}), f)
+    os.utime(f, (1_700_000_000, 1_700_000_000))
+    ex = tmp_path / "rows.txt"
+    e = dict(e, HOME=str(tmp_path / "me"), RELIC5_CONFIG="0", RELIC5_SCAN=str(tmp_path / "scan"), RELIC5_EXCLUDE_ROWS_FILE=str(ex))
+    assert push(e).returncode == 0
+    part = hub / "relic5/parts/m5/text/2026-10.parquet"
+    assert int(part.stat().st_mtime) == 1_700_000_000
+    ex.write_text(f"{a} {k}\n")
+    assert push(e).returncode == 0
+    assert pq.read_table(part).column("text").to_pylist() == ["keep"] and int(part.stat().st_mtime) != 1_700_000_000
+
+
+def test_a_part_replaced_between_the_two_reads(env, tmp_path):
+    """The extractor may write a part anew while the push looks at it: the mask must be the one of the rows that are written."""
+    import sys
+    import pyarrow as pa, pyarrow.parquet as pq
+    src, hub, e = env
+    a, k, k2 = "11111111-2222-3333-4444-555555555555", "a1" * 16, "b2" * 16
+    (src / "tools/2026-10.parquet").unlink()
+    f, new = src / "text/2026-10.parquet", tmp_path / "new.parquet"
+    def part(rows, to): pq.write_table(pa.table({"sid": [a, a], "msgkey": [r[0] for r in rows], "cat": ["x", "x"], "text": [r[1] for r in rows]}), to)
+    part([(k, "bad"), (k2, "keep")], f)
+    part([(k2, "keep"), (k, "bad")], new)                    # the same rows, the other way round
+    ex, site = tmp_path / "rows.txt", tmp_path / "site"
+    ex.write_text(f"{a} {k}\n")
+    site.mkdir()
+    (site / "sitecustomize.py").write_text(
+        "import os, shutil, pyarrow.parquet as pq\n"
+        "real = pq.read_table\n"
+        "def read_table(p, *a, **kw):\n"
+        "    t = real(p, *a, **kw)\n"
+        f"    if kw.get('columns') and os.path.exists({str(new)!r}): os.replace({str(new)!r}, p)\n"
+        "    return t\n"
+        "pq.read_table = read_table\n")
+    r = push(dict(e, HOME=str(tmp_path / "me"), RELIC5_CONFIG="0", RELIC5_SCAN=str(tmp_path / "scan"), RELIC5_EXCLUDE_ROWS_FILE=str(ex),
+                  PYTHONPATH=str(site), RELIC5_PY=os.environ.get("RELIC5_PY", sys.executable)))
+    assert r.returncode == 0, r.stderr
+    assert not new.exists()                                   # it really was replaced in between
+    assert pq.read_table(hub / "relic5/parts/m5/text/2026-10.parquet").column("text").to_pylist() == ["keep"]

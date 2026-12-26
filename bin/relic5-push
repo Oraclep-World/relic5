@@ -74,7 +74,38 @@ if [ -e "$EXFILE" ]; then
   done < "$EXFILE"
   EXCLUDE=$(echo $EXCLUDE)
 fi
+# Per-row exclude list: one "<session uuid> <msgkey>" per line, for a chat that stays searchable without a few of its
+# messages. Same file rules as above (fail closed). A listed row that no part holds refuses the push too: a message
+# whose key changed would otherwise go out again without a word.
+ROWFILE="${RELIC5_EXCLUDE_ROWS_FILE:-$HOME/.config/relic5/exclude-rows.txt}"
+EXROWS=""
+ROWDIR=$(dirname "$ROWFILE"); CR=$(printf '\r')
+# "no list" is an answer only if we could look: the first thing that exists on the way up must be a folder we can enter
+d="$ROWDIR"
+while [ ! -e "$d" ] && [ ! -L "$d" ]; do d=$(dirname "$d"); done
+[ -d "$d" ] && [ -x "$d" ] || { echo "refuse: cannot look into $d for the exclude-rows file" >&2; exit 2; }
+if [ -e "$ROWFILE" ] || [ -L "$ROWFILE" ]; then   # a dead link is a list that cannot be read, not "no list"
+  # 0 bytes is what a full disk leaves of a file: nothing listed = a file with one comment line
+  [ -r "$ROWFILE" ] && [ -f "$ROWFILE" ] && [ -s "$ROWFILE" ] || { echo "refuse: exclude-rows file $ROWFILE is empty or cannot be read (nothing to leave out = one comment line)" >&2; exit 2; }
+  # read drops NUL bytes without a word, and a crash can leave a file full of them
+  [ "$(tr -d '\000' <"$ROWFILE" | wc -c)" = "$(wc -c <"$ROWFILE")" ] || { echo "refuse: NUL bytes in $ROWFILE" >&2; exit 2; }
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%"$CR"}   # Windows line ends; any other CR would hide the lines after a comment
+    case "$line" in *"$CR"*) echo "refuse: a carriage return inside a line of $ROWFILE" >&2; exit 2;; esac
+    line=$(printf '%s' "$line" | tr '\t' ' ' | sed 's/#.*//; s/^ *//; s/ *$//; s/  */ /g' | tr 'A-F' 'a-f')
+    [ -n "$line" ] || continue
+    printf '%s' "$line" | grep -Eq '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12} [0-9a-f]{32}$' || { echo "refuse: bad line in $ROWFILE (want: <session uuid> <msgkey>)" >&2; exit 2; }
+    EXROWS="$EXROWS ${line% *}:${line#* }"
+  done < "$ROWFILE"
+  EXROWS=$(echo $EXROWS)
+fi
+FILTER="$PRIVATE$EXCLUDE$EXROWS"   # not empty = send the filtered copies
 PSTAGE="${RELIC5_PRIVATE_STAGE:-$HOME/.cache/relic5/push-filtered}"
+# A row list that was there and is gone is not "nothing listed": refuse. To take the last row off, leave one comment line.
+if [ -n "$EXROWS" ]; then { mkdir -p "$PSTAGE" && : > "$PSTAGE/.had-rows"; } || { echo "refuse: cannot write in $PSTAGE" >&2; exit 2; }
+elif [ -e "$ROWFILE" ]; then [ -n "$DRY" ] || rm -f "$PSTAGE/.had-rows"   # a dry run never takes the mark away (it may set it)
+elif [ -e "$PSTAGE/.had-rows" ]; then echo "refuse: the exclude-rows file $ROWFILE is gone, the last push had one (nothing to leave out any more = a file with one comment line)" >&2; exit 2
+fi
 
 case "$MACHINE" in *[!a-z0-9-]*|"") echo "bad machine name: '$MACHINE'" >&2; exit 2;; esac
 [ -d "$SRC" ] || { echo "no $SRC" >&2; exit 2; }
@@ -133,13 +164,21 @@ sent_total=0
 SCAN="${RELIC5_SCAN:-$HOME/.relic-scan}/meta"
 # With private repos: filtered copies of every stream part and of meta/sessions.parquet + vaults.json go to $PSTAGE
 # (rewritten only when the source changed, with the source's mtime), and those are sent instead of the originals.
-if [ -n "$PRIVATE" ] || [ -n "$EXCLUDE" ]; then
+if [ -n "$FILTER" ]; then
   PY="${RELIC5_PY:-$(dirname "$0")/../.venv/bin/python}"; [ -x "$PY" ] || PY=python3
-  "$PY" - "$SRC" "$SCAN" "$PSTAGE" "$STREAMS" "$PRIVATE" "$EXCLUDE" <<'PY' || { echo "refuse: private filter failed" >&2; exit 1; }
+  "$PY" - "$SRC" "$SCAN" "$PSTAGE" "$STREAMS" "$PRIVATE" "$EXCLUDE" "$EXROWS" <<'PY' || { echo "refuse: private filter failed" >&2; exit 1; }
 import json, os, sys
 import pyarrow as pa, pyarrow.compute as pc, pyarrow.parquet as pq
 src, scan, stage, streams, private = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].split(), sys.argv[5].split()
 excluded = sys.argv[6].split()
+rows = {tuple(x.split(":")) for x in sys.argv[7].split()}   # (sid, msgkey)
+found = set()
+
+def row_mask(t):
+    """the listed messages, every chunk of them: session AND key must match"""
+    sid, key = t["sid"].cast(pa.string()).to_pylist(), t["msgkey"].cast(pa.string()).to_pylist()
+    pair = [((s or "").lower(), (k or "").lower()) for s, k in zip(sid, key)]
+    return pa.array([p in rows for p in pair], pa.bool_()), {p for p in pair if p in rows}
 
 def private_rows(t):
     m = None
@@ -159,8 +198,10 @@ def private_rows(t):
     return m
 
 PSIG = "private=" + ",".join(sorted(set(private))) + " exclude=" + ",".join(sorted(set(excluded)))
+if rows:   # only then: without the list no stage copy of today is written anew
+    PSIG += " rows=" + ",".join(sorted(":".join(x) for x in rows))
 
-def filt(a, b):
+def filt(a, b, stream=False):
     # The stage copy is reused while its .src sig matches: the source's size + mtime AND the private list it was
     # filtered with (ferris on relic5#9: a house that joins the team later must be dropped from old months too).
     st = os.stat(a)
@@ -168,17 +209,28 @@ def filt(a, b):
     sig = f"{src_sig} {PSIG}"
     sigp = os.path.join(os.path.dirname(b), "." + os.path.basename(b) + ".src")
     old = open(sigp).read() if os.path.exists(sigp) else None
+    here = None
+    if rows and stream:   # looked for on every push, also when the stage copy is reused
+        if not {"sid", "msgkey"} <= set(pq.read_schema(a).names):
+            raise SystemExit("no sid or msgkey column: cannot filter single rows")
+        here, seen = row_mask(pq.read_table(a, columns=["sid", "msgkey"]))
+        found.update(seen)
     if os.path.exists(b) and old == sig:
         return 0
     t = pq.read_table(a)
     m = private_rows(t)
+    if here is not None:   # the mask of THIS read: the part may have been replaced since the look above
+        here, seen = row_mask(t)
+        found.update(seen)
+        m = pc.or_(pc.fill_null(m, False), here)
     n = pc.sum(m).as_py() or 0
     os.makedirs(os.path.dirname(b), exist_ok=True)
     pq.write_table(t.filter(pc.invert(m)), b + ".tmp")
-    # the stage copy carries the source's mtime, so an unchanged month is skipped by rsync. When only the private list
+    # when the source changed, the stage copy carries its mtime, so rsync skips a month it has sent. When only a list
     # changed, the source's mtime is unchanged too: keep the write time instead, so rsync sends the new copy even if
     # its size happens to match the old one.
-    if not (old and " private=" in old and old.split(" private=")[0] == src_sig):
+    # The first filtered copy after an unfiltered push has no old signature: it keeps the write time too.
+    if old and old.endswith(" " + PSIG):
         os.utime(b + ".tmp", ns=(st.st_atime_ns, st.st_mtime_ns))
     os.replace(b + ".tmp", b)
     open(sigp, "w").write(sig)
@@ -192,7 +244,9 @@ for s in streams:
     os.makedirs(os.path.join(stage, s), exist_ok=True)
     for f in sorted(os.listdir(d)):
         if f.endswith(".parquet") and not f.startswith("."):
-            dropped += filt(os.path.join(d, f), os.path.join(stage, s, f))
+            dropped += filt(os.path.join(d, f), os.path.join(stage, s, f), stream=True)
+if rows - found:
+    raise SystemExit(f"{len(rows - found)} of {len(rows)} listed rows are in no part (key changed? chat gone?): look at the exclude-rows file")
 if os.path.isfile(os.path.join(scan, "sessions.parquet")):
     dropped += filt(os.path.join(scan, "sessions.parquet"), os.path.join(stage, "meta", "sessions.parquet"))
 v = os.path.join(scan, "vaults.json")
@@ -204,12 +258,12 @@ if os.path.isfile(v):
     json.dump(j, open(os.path.join(stage, "meta", "vaults.json.tmp"), "w"))
     st = os.stat(v); os.utime(os.path.join(stage, "meta", "vaults.json.tmp"), ns=(st.st_atime_ns, st.st_mtime_ns))
     os.replace(os.path.join(stage, "meta", "vaults.json.tmp"), os.path.join(stage, "meta", "vaults.json"))
-print(f"private: {' '.join(private)}" + (f" excluded-sessions: {len(excluded)}" if excluded else "") + f" (rows dropped this push: {dropped})")
+print(f"private: {' '.join(private)}" + (f" excluded-sessions: {len(excluded)}" if excluded else "") + (f" excluded-rows: {len(rows)}" if rows else "") + f" (rows dropped this push: {dropped})")
 PY
 fi
 for s in $STREAMS; do
   [ -d "$SRC/$s" ] || continue
-  from="$SRC/$s"; [ -n "$PRIVATE$EXCLUDE" ] && from="$PSTAGE/$s"
+  from="$SRC/$s"; [ -n "$FILTER" ] && from="$PSTAGE/$s"
   # --stats is parsed into one line per stream: files sent, bytes sent.
   out=$(rsync -a $DRY --timeout=120 --stats --exclude='.*' "$from/" "$R$target/$s/" 2>&1) || { echo "$out" >&2; rc=1; continue; }
   report "$s" "$out"
@@ -218,7 +272,7 @@ done
 # Plus months.json, relic-scan's per-month manifest (rows, first/max ts, keys, late rows; relic4-scan PR #35).
 # Plus vaults.json, what each ψ note's "vault:<id>" means (oracle name, path: relic5 vaults.py).
 META=$(for f in sessions.parquet months.json vaults.json; do
-  if [ -n "$PRIVATE$EXCLUDE" ] && [ "$f" != months.json ]; then [ -f "$PSTAGE/meta/$f" ] && printf '%s ' "$PSTAGE/meta/$f"
+  if [ -n "$FILTER" ] && [ "$f" != months.json ]; then [ -f "$PSTAGE/meta/$f" ] && printf '%s ' "$PSTAGE/meta/$f"
   else [ -f "$SCAN/$f" ] && printf '%s ' "$SCAN/$f"; fi; done)
 if [ -n "$META" ] && on_hub "mkdir -p '$target/meta'"; then   # openrsync (macOS) has no --mkpath
   out=$(rsync -a $DRY --timeout=120 --stats $META "$R$target/meta/" 2>&1) || { echo "$out" >&2; rc=1; }
