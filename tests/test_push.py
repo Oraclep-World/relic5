@@ -612,7 +612,11 @@ def test_the_mark_outlives_the_cache_and_a_push_that_failed(env, tmp_path, name)
     r = push(e)
     assert r.returncode == 2 and "says nothing" in r.stderr   # only an empty line: not emptied on purpose
     ex.write_text("# nobody\n")
-    assert push(dict(e, RELIC5_MACHINE="Bad Name")).returncode == 2
+    fake = tmp_path / "fakebin/rsync"
+    fake.write_text("#!/bin/sh\nexit 12\n")
+    fake.chmod(0o755)
+    assert push(e).returncode == 1
+    fake.unlink()
     ex.unlink()
     assert "is gone" in push(e).stderr                        # a failed push took no mark away
     ex.write_text("# nobody\n")
@@ -630,6 +634,7 @@ def test_titles_and_summaries_of_what_is_listed_stay_here(env, tmp_path, name):
     t = pq.read_table(base / "meta/sessions.parquet").to_pylist()
     assert [(r["sid"], r["title"]) for r in t] == ([(a, None), (b, "keep")] if name == "ROWS" else [(b, "keep")])
     lines = [json.dumps({"sid": a.upper(), "answer": "bad"}), json.dumps({"sid": b, "answer": "keep"}), "half a li"]
+    lines += [json.dumps({"sid": x, "answer": "bad"}) for x in (f" {a} ", None, [a])]
     (src / "report/session-readings.jsonl").write_text("\n".join(lines) + "\n")
     (src / "report/readings.jsonl").write_text('{"unit": "2026-10-01 day", "answer": "bad"}\n')
     assert push(e).returncode == 0
@@ -638,17 +643,29 @@ def test_titles_and_summaries_of_what_is_listed_stay_here(env, tmp_path, name):
     assert not (out / "m5.jsonl").exists()                    # a window reading names no session: it stays here
     ex.write_text("# nobody\n")
     assert push(e).returncode == 0
-    assert (out / "m5.jsonl").exists() and len((out / "sessions/m5.jsonl").read_text().splitlines()) == 3
+    assert (out / "m5.jsonl").exists() and len((out / "sessions/m5.jsonl").read_text().splitlines()) == 6
+    ex.write_text(f"{a} {'a1' * 16}\n" if name == "ROWS" else a + "\n")
+    (src / "report/session-readings.jsonl").write_text(lines[0] + "\n")
+    assert push(e).returncode == 0
+    assert (out / "sessions/m5.jsonl").read_text() == ""      # no line left: the hub does not keep the older file
 
 
 def test_summaries_of_private_repos_stay_here(env, tmp_path):
     import json
+    import pyarrow.parquet as pq
     src, hub, _ = env
     a, b, ex, e, base = two_chats(env, tmp_path, "ROWS")
     ex.write_text("# nobody\n")
-    (src / "report/session-readings.jsonl").write_text("".join(json.dumps({"sid": s}) + "\n" for s in (a, b, "unknown")))
-    assert push(dict(e, RELIC5_PRIVATE="y-oracle")).returncode == 0
-    assert (hub / "relic5/readings/sessions/m5.jsonl").read_text() == json.dumps({"sid": a}) + "\n"
+    cut = json.dumps({"sid": a, "en": "~"}).encode().replace(b"~", b"\xe0\xb8") + b"\n"   # a Thai letter cut in two
+    (src / "report/session-readings.jsonl").write_bytes(cut + "".join(json.dumps({"sid": s}) + "\n" for s in (b, "unknown")).encode())
+    r = push(dict(e, RELIC5_PRIVATE="y-oracle"))
+    assert r.returncode == 0 and "warning" not in r.stderr
+    assert (hub / "relic5/readings/sessions/m5.jsonl").read_bytes() == cut
+    assert pq.read_table(base / "text/2026-10.parquet").column("text").to_pylist() == ["bad"]
+    assert push(dict(e, RELIC5_PRIVATE="Y-Oracle")).returncode == 0        # written with capitals: the same repo
+    assert pq.read_table(base / "text/2026-10.parquet").column("text").to_pylist() == ["bad"]
+    r = push(dict(e, RELIC5_PRIVATE="y-oracle y-oracle-oracle"))
+    assert "1 of 2 private repos have no session" in r.stderr and "y-oracle" not in r.stderr
 
 
 def test_a_session_list_and_parts_it_does_not_fit(env, tmp_path):
@@ -688,3 +705,55 @@ def test_a_staged_month_that_left_the_source_is_filtered_too(env, tmp_path, name
     assert r.returncode == 0, r.stderr
     for m in ("10", "11"):
         assert pq.read_table(base / f"text/2026-{m}.parquet").column("text").to_pylist() == ["keep"]
+    (src / "text/2026-11.parquet").unlink()                   # now it stands in staged copies only, already taken out
+    for _ in range(2):
+        r = push(e)
+        assert r.returncode == 0, r.stderr
+
+
+@pytest.mark.parametrize("line", ["[x; y]", "[y; x]", "[x;y]", "[y, x;z]", "[a;end, y]", "[y$(id)]"])
+def test_a_bad_name_in_the_private_team_sends_nothing(env, tmp_path, line):
+    src, hub, _ = env
+    a, b, ex, e, base = two_chats(env, tmp_path, "ROWS")
+    before = (base / "text/2026-10.parquet").read_bytes()
+    team = tmp_path / "private.yaml"
+    team.write_text(f"members: {line}\n")
+    ex.write_text("# nobody\n")
+    r = push(dict(e, RELIC5_PRIVATE_TEAM=str(team)))
+    assert r.returncode == 2 and "bad private house name" in r.stderr
+    assert (base / "text/2026-10.parquet").read_bytes() == before
+
+
+def test_a_copy_of_an_older_filter_is_not_used_again(env, tmp_path):
+    """Same source, same list: only the number of the filter says that the staged copy is an old one."""
+    import re
+    import pyarrow.parquet as pq
+    src, hub, _ = env
+    a, b, ex, e, base = two_chats(env, tmp_path, "SESSIONS")
+    stage = tmp_path / "own-stage"
+    for d, f in (("text", "2026-10.parquet"), ("meta", "sessions.parquet")):
+        sig = stage / d / f".{f}.src"
+        old = re.sub(r"filter=\d+ ", "", sig.read_text())
+        assert old != sig.read_text()
+        sig.write_text(old)
+        (stage / d / f).write_bytes((src / "text/2026-10.parquet" if d == "text" else tmp_path / "scan/meta/sessions.parquet").read_bytes())
+    assert push(e).returncode == 0
+    assert pq.read_table(base / "text/2026-10.parquet").column("text").to_pylist() == ["keep"]
+    assert pq.read_table(base / "meta/sessions.parquet").column("sid").to_pylist() == [b]
+
+
+@BOTH
+def test_a_slow_push_leaves_the_mark_of_a_later_one(env, tmp_path, name):
+    """This push read a list emptied on purpose; while it sends, another one reads a new line and sets its mark."""
+    import shutil
+    a, b, ex, e, base = two_chats(env, tmp_path, name)
+    mark, fake = tmp_path / f"own-state/had-{name.lower()}", tmp_path / "fakebin/rsync"
+    assert mark.exists()
+    ex.write_text("# nobody\n")
+    fake.write_text(f"#!/bin/sh\nprintf 4711-1 > '{mark}'\nexec {shutil.which('rsync')} \"$@\"\n")
+    fake.chmod(0o755)
+    assert push(e).returncode == 0
+    assert mark.read_text() == "4711-1"
+    fake.unlink()
+    assert push(e).returncode == 0
+    assert not mark.exists()                                  # nobody in between: it goes
