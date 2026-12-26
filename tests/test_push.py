@@ -776,16 +776,50 @@ def test_the_log_of_a_repo_named_private_stays_home(env, tmp_path):
     here.mkdir()
     for n in ("some-private", "wide"):
         (here / n).write_text("")
-    def sent(**kw):
+    def run(**kw):
         subprocess.run(["rm", "-rf", str(hub / "relic5")], check=True)
         # in a folder with files that a careless * would turn the patterns into: names of no repo here
-        r = subprocess.run([os.path.join(REPO, "bin/relic5-push")], env=dict(e, **kw), capture_output=True, text=True, cwd=here)
+        return subprocess.run([os.path.join(REPO, "bin/relic5-push")], env=dict(e, **kw), capture_output=True, text=True, cwd=here)
+    def sent(**kw):
+        r = run(**kw)
         assert r.returncode == 0, r.stderr
         return sorted(p.stem for p in (hub / "relic5/parts/m5/git").rglob("*.log"))
     assert sent() == ["privet", "widget"] and not list(cache.rglob("*rivate*"))
-    for more in ("", " ", "nothing"):
+    for more in ("", " ", "nothing", "Widget"):
         assert sent(RELIC5_GIT_SKIP=more) == ["privet", "widget"], more
+    for more, warned in (("widget", False), ("wid*", False), ("Widget", True), ("widget wdiget", True)):
+        assert ("no repo here is called" in run(RELIC5_GIT_SKIP=more).stderr) == warned, more
+    for bad in ("widget,privet", "acme/widget", "widget/", "$(id)", "wid;get"):
+        r = run(RELIC5_GIT_SKIP=bad)
+        assert r.returncode == 2 and "bare repo names" in r.stderr and not (hub / "relic5").exists(), bad
     assert sent(RELIC5_GIT_SKIP="wid*") == ["privet"]
     assert sent(RELIC5_GIT_SEND_PRIVATE="1") == sorted(names)
     assert sent() == ["privet", "widget"]                     # the older logs still lie in the cache
     assert sent(RELIC5_GIT_SKIP="wid* privet", RELIC5_GIT_SEND_PRIVATE="1") == ["Private-notes", "acme-books-private"]
+
+
+@pytest.mark.parametrize("how", [{}, {"RELIC5_GIT_SKIP": "books"}, {"RELIC5_PRIVATE": "books"}])
+def test_a_worktree_of_a_repo_that_stays_home_stays_too(env, tmp_path, how):
+    """git log --all in a worktree prints the log of the repo it belongs to, whatever its folder is called."""
+    src, hub, e = env
+    pytest.importorskip("pyarrow")
+    root, fb, cache = tmp_path / "ghq", tmp_path / "fakebin", tmp_path / "gitcache"
+    org = root / "github.com/acme"
+    home = "books" if how else "books-private"
+    for n, wt in ((home, "wt-7"), ("widget", "wt-8")):
+        (org / n).mkdir(parents=True)
+        for a in (["init", "-q"], ["-c", "user.name=N", "-c", "user.email=n@x", "commit", "-q", "--allow-empty", "-m", f"of {n}"],
+                  ["worktree", "add", "-q", str(org / wt), "-b", wt]):
+            subprocess.run(["git", "-C", str(org / n), *a], check=True, capture_output=True)
+    (fb / "ghq").write_text(f"#!/bin/sh\n[ \"$1\" = root ] && echo {root} && exit 0\nls -d {org}/*\n")
+    (fb / "ghq").chmod(0o755)
+    old = cache / "github.com/acme/wt-7.log"                   # read by an older push
+    old.parent.mkdir(parents=True)
+    old.write_text(f"of {home}")
+    for f in (src / "text/2026-10.parquet", src / "tools/2026-10.parquet"):
+        f.unlink()                                            # made-up bytes: a private list would want to read them
+    r = push(dict(e, RELIC5_GIT="1", RELIC5_GIT_CACHE=str(cache), RELIC5_GIT_EVERY="0", RELIC5_PY=os.environ.get("RELIC5_PY", "python3"),
+                  RELIC5_SCAN=str(tmp_path / "noscan"), RELIC5_CONFIG="0", **how))
+    assert r.returncode == 0, r.stderr
+    assert sorted(p.stem for p in (hub / "relic5/parts/m5/git").rglob("*.log")) == ["widget", "wt-8"]
+    assert not old.exists()
