@@ -254,3 +254,31 @@ def test_status_counts_sessions_once_indexed(client, root):
     from relic5.cli import main
     main(["index", "--root", root])
     assert client.get("/api/status", headers=H).json()["rows"]["sessions"] > 0
+
+
+def test_a_page_of_another_site_may_not_call_the_hub(root):
+    """The loopback door asks for no token, so the browser's own headers must tell a web page from a program."""
+    from relic5.doors import Doors
+
+    class Local(Doors):        # the test client is not 127.0.0.1
+        def door(self, server, client, host, bearer):
+            return "loopback"
+    c = TestClient(make_app(root, {}, Local({})), base_url="http://127.0.0.1:8795")
+    call = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    plain = {"Content-Type": "text/plain"}                    # goes out of a browser without a preflight
+    assert c.post("/mcp", content=call, headers=plain).status_code == 200                                       # a program
+    assert c.post("/mcp", content=call, headers=plain | {"Origin": "http://127.0.0.1:8795"}).status_code == 200    # the hub's own page
+    bad = [{"Origin": o} for o in ("https://evil.example", "null", "", "http://127.0.0.1", "http://127.0.0.1:3000", "http://localhost:8795",
+                                   "http://127.0.0.1:8795.evil.example", "https://evil.example/127.0.0.1:8795", "http://127.0.0.1:8795@evil.example")]
+    bad += [{"Sec-Fetch-Site": s, "Sec-Fetch-Mode": "no-cors"} for s in ("cross-site", "same-site")]
+    for h in bad:
+        r = c.post("/mcp", content=call, headers=plain | h)
+        assert r.status_code == 403 and "tools" not in r.text, h
+        assert c.get("/api/search?q=hub", headers=h).status_code == 403, h
+        assert c.post("/login", headers=h).status_code == 403 and c.post("/oauth/register", content="{}", headers=h).status_code == 403, h
+        assert c.options("/mcp", headers=h | {"Access-Control-Request-Method": "POST"}).status_code == 403, h
+    link = {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate"}
+    assert c.get("/", headers=link).status_code == 200                                                            # a link to the hub
+    assert c.post("/mcp", content=call, headers=plain | link | {"Origin": "https://evil.example"}).status_code == 403   # a form sent from there
+    own = {"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors"}
+    assert c.get("/api/search?q=hub", headers=own).status_code == 200

@@ -457,6 +457,15 @@ def make_app(root: str, tokens: "Tokens | dict[str, str]", doors: "Doors | None"
             return doors.served(xff, request.headers.get("tailscale-user-login", ""), request.url.hostname)
         return doors.door(server, client, request.url.hostname, got)
 
+    def foreign(request: Request) -> bool:
+        """Does a page of another site send this? A browser says so itself; programs (MCP clients, hooks, curl) say nothing.
+        A link that opens the hub in the browser is fine. /arra/ has its own list (arra.py)."""
+        origin = request.headers.get("origin")
+        if origin is not None:
+            return urlparse(origin).netloc.lower() != request.headers.get("host", "").lower()
+        return (request.headers.get("sec-fetch-site", "") in ("cross-site", "same-site")
+                and request.headers.get("sec-fetch-mode") != "navigate")
+
     @app.middleware("http")
     async def auth(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
         path = request.url.path
@@ -464,6 +473,8 @@ def make_app(root: str, tokens: "Tokens | dict[str, str]", doors: "Doors | None"
             name, mime = ICONS[path]
             return Response(open(os.path.join(os.path.dirname(__file__), "icons", name), "rb").read(), media_type=mime,
                             headers={"cache-control": "public, max-age=86400"})
+        if not path.startswith("/arra/") and foreign(request):   # the loopback door asks for no token: a web page must not use it
+            return JSONResponse({"error": "relic5: a page of another site may not call this hub"}, status_code=403)
         if (request.url.hostname or "").lower() in PUBLICS and not (path == "/mcp" or path.startswith(OPEN)):
             return JSONResponse({"error": "not found"}, status_code=404)   # the tunnel shows only the MCP door
         if path == "/login" or path.startswith(OPEN):
