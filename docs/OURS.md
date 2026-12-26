@@ -59,7 +59,7 @@ All optional; the defaults are ours.
 | `RELIC5_BACKUP_DIR` | `~/relic5-backup/main` | where `bin/relic5-backup` writes snapshots |
 | `RELIC5_S3_ENDPOINT` | `http://127.0.0.1:9200` | S3 hub / offsite endpoint (offsite is off unless set) |
 | `RELIC5_RELIC4` | empty | relic4 checkout for the (disabled) gb300 engine |
-| `RELIC5_GIT_SKIP` | every name with `private` in it | repos whose git log `bin/relic5-push` keeps home: names, blanks between, `*` allowed; set empty = none. What the hub got earlier is not taken back |
+| `RELIC5_GIT_SKIP`, `RELIC5_GIT_SEND_PRIVATE` | empty, `0` | repos whose git log `bin/relic5-push` keeps home: every name with `private` in it, and the names given here, blanks between, `*` allowed. `RELIC5_GIT_SEND_PRIVATE=1` sends the former. What the hub or an S3 staging copy got earlier is not taken back |
 | `RELIC5_MEMORY`, `RELIC5_CONFIG`, `RELIC5_GIT` | `1` | set `0` to skip memory notes / config files / git commits in `bin/relic5-push` |
 | `RELIC5_ARRA_ORIGINS` | empty | the pages of other origins that may read `/arra/api`, e.g. `https://studio.buildwithoracle.com`; `local` = a page on any port of this machine; empty = none (upstream lets its own apps in) |
 | `RELIC5_EXCLUDE_SESSIONS_FILE`, `RELIC5_EXCLUDE_ROWS_FILE` | `~/.config/relic5/exclude-sessions.txt`, `~/.config/relic5/exclude-rows.txt` | the two lists of `bin/relic5-push`; no file = nothing left out, unless the last push had one: then it refuses |

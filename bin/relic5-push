@@ -15,7 +15,7 @@ set -u
 STAMP=                                          # set by bin/relic5-install on a copy outside this checkout
 # What this push sends, as a number: bumped only when the behaviour changes (streams, meta files, _sync.json, local
 # hub...). relic_status compares this, not the git hash, which differs after every commit (relic4-scan, 2026-10-23).
-PUSH_FORMAT=11
+PUSH_FORMAT=12
 # The ssh target. RELIC5_HUB_SSH wins; RELIC5_HUB may be the hub's HTTP url (relic-chain sets it for its SYNC check):
 # then the ssh target is ${RELIC5_HUB_USER:-$USER}@<its host> (a loopback url = local), not the url.
 # Default "local": the hub is this machine (`main`), same rsync with no ssh to itself. A loopback URL means local too.
@@ -571,8 +571,10 @@ fi
 # transcripts after 30 days by default). One `git log --all` per repo of `ghq list` -> parts/<machine>/git/<host>/<org>/<repo>.log,
 # fields split by 0x1f, commits by 0x1e. Re-read at most every RELIC5_GIT_EVERY seconds (default 3600), and a repo only
 # when its refs moved, so a push between costs nothing. RELIC5_GIT=0 turns it off.
-# RELIC5_GIT_SKIP: repo names whose log stays home, blanks between, * allowed; by default every repo with "private" in its name.
-GSKIP="${RELIC5_GIT_SKIP-*[Pp][Rr][Ii][Vv][Aa][Tt][Ee]*}"
+# The log of every repo with "private" in its name stays home; RELIC5_GIT_SKIP names more, blanks between, * allowed.
+# Only RELIC5_GIT_SEND_PRIVATE=1 sends the former: naming one more repo must not let the others out.
+GSKIP="${RELIC5_GIT_SKIP:-}"
+[ "${RELIC5_GIT_SEND_PRIVATE:-0}" = 1 ] || GSKIP="$GSKIP *[Pp][Rr][Ii][Vv][Aa][Tt][Ee]*"
 git_skip() {   # the repo's name against each pattern; noglob: a pattern is not a list of the files here
   set -f; for p in $GSKIP; do case "$1" in $p) set +f; return 0;; esac; done; set +f; return 1
 }
