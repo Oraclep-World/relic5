@@ -757,3 +757,194 @@ def test_a_slow_push_leaves_the_mark_of_a_later_one(env, tmp_path, name):
     fake.unlink()
     assert push(e).returncode == 0
     assert not mark.exists()                                  # nobody in between: it goes
+
+
+def test_the_log_of_a_repo_named_private_stays_home(env, tmp_path):
+    """By its name, also when it was read by an older push; the setting adds names and never takes this away."""
+    src, hub, e = env
+    root, fb, cache = tmp_path / "ghq", tmp_path / "fakebin", tmp_path / "gitcache"
+    names = ["widget", "acme-books-private", "Private-notes", "privet"]
+    for n in names:
+        repo = root / "github.com/acme" / n
+        repo.mkdir(parents=True)
+        for a in (["init", "-q"], ["-c", "user.name=N", "-c", "user.email=n@x", "commit", "-q", "--allow-empty", "-m", "one"]):
+            subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True)
+    (fb / "ghq").write_text(f"#!/bin/sh\n[ \"$1\" = root ] && echo {root} && exit 0\nls -d {root}/github.com/acme/*\n")
+    (fb / "ghq").chmod(0o755)
+    e = dict(e, RELIC5_GIT="1", RELIC5_GIT_CACHE=str(cache), RELIC5_GIT_EVERY="0")
+    here = tmp_path / "here"
+    here.mkdir()
+    for n in ("some-private", "wide"):
+        (here / n).write_text("")
+    def run(**kw):
+        subprocess.run(["rm", "-rf", str(hub / "relic5")], check=True)
+        # in a folder with files that a careless * would turn the patterns into: names of no repo here
+        return subprocess.run([os.path.join(REPO, "bin/relic5-push")], env=dict(e, **kw), capture_output=True, text=True, cwd=here)
+    def sent(**kw):
+        r = run(**kw)
+        assert r.returncode == 0, r.stderr
+        return sorted(p.stem for p in (hub / "relic5/parts/m5/git").rglob("*.log"))
+    assert sent() == ["privet", "widget"] and not list(cache.rglob("*rivate*"))
+    for more in ("", " ", "nothing", "Widget"):
+        assert sent(RELIC5_GIT_SKIP=more) == ["privet", "widget"], more
+    for more, warned in (("widget", False), ("wid*", False), ("Widget", True), ("widget wdiget", True)):
+        assert ("no repo here is called" in run(RELIC5_GIT_SKIP=more).stderr) == warned, more
+    for bad in ("widget,privet", "acme/widget", "widget/", "$(id)", "wid;get"):
+        r = run(RELIC5_GIT_SKIP=bad)
+        assert r.returncode == 2 and "bare repo names" in r.stderr and not (hub / "relic5").exists(), bad
+    assert sent(RELIC5_GIT_SKIP="wid*") == ["privet"]
+    assert sent(RELIC5_GIT_SEND_PRIVATE="1") == sorted(names)
+    assert sent() == ["privet", "widget"]                     # the older logs still lie in the cache
+    assert sent(RELIC5_GIT_SKIP="wid* privet", RELIC5_GIT_SEND_PRIVATE="1") == ["Private-notes", "acme-books-private"]
+
+
+@pytest.mark.parametrize("how", [{}, {"RELIC5_GIT_SKIP": "books"}, {"RELIC5_PRIVATE": "books"}])
+def test_a_worktree_of_a_repo_that_stays_home_stays_too(env, tmp_path, how):
+    """git log --all in a worktree prints the log of the repo it belongs to, whatever its folder is called."""
+    src, hub, e = env
+    pytest.importorskip("pyarrow")
+    root, fb, cache = tmp_path / "ghq", tmp_path / "fakebin", tmp_path / "gitcache"
+    org = root / "github.com/acme"
+    home = "books" if how else "books-private"
+    for n, wt in ((home, "wt-7"), ("widget", "wt-8")):
+        (org / n).mkdir(parents=True)
+        for a in (["init", "-q"], ["-c", "user.name=N", "-c", "user.email=n@x", "commit", "-q", "--allow-empty", "-m", f"of {n}"],
+                  ["worktree", "add", "-q", str(org / wt), "-b", wt]):
+            subprocess.run(["git", "-C", str(org / n), *a], check=True, capture_output=True)
+    (fb / "ghq").write_text(f"#!/bin/sh\n[ \"$1\" = root ] && echo {root} && exit 0\nls -d {org}/*\n")
+    (fb / "ghq").chmod(0o755)
+    old = cache / "github.com/acme/wt-7.log"                   # read by an older push
+    old.parent.mkdir(parents=True)
+    old.write_text(f"of {home}")
+    for f in (src / "text/2026-10.parquet", src / "tools/2026-10.parquet"):
+        f.unlink()                                            # made-up bytes: a private list would want to read them
+    r = push(dict(e, RELIC5_GIT="1", RELIC5_GIT_CACHE=str(cache), RELIC5_GIT_EVERY="0", RELIC5_PY=os.environ.get("RELIC5_PY", "python3"),
+                  RELIC5_SCAN=str(tmp_path / "noscan"), RELIC5_CONFIG="0", **how))
+    assert r.returncode == 0, r.stderr
+    assert sorted(p.stem for p in (hub / "relic5/parts/m5/git").rglob("*.log")) == ["widget", "wt-8"]
+    # nor inside the hour, when no log is read again; and the cache is left alone, a dry run changes nothing there
+    subprocess.run(["rm", "-rf", str(hub / "relic5")], check=True)
+    before = sorted((str(p), p.stat().st_mtime_ns) for p in cache.rglob("*.log"))
+    e = dict(e, RELIC5_GIT="1", RELIC5_GIT_CACHE=str(cache), RELIC5_PY=os.environ.get("RELIC5_PY", "python3"),
+             RELIC5_SCAN=str(tmp_path / "noscan"), RELIC5_CONFIG="0", **how)
+    assert push(e, "-n").returncode == 0 and not (hub / "relic5/parts/m5/git").exists()
+    assert push(e).returncode == 0
+    assert sorted(p.stem for p in (hub / "relic5/parts/m5/git").rglob("*.log")) == ["widget", "wt-8"]
+    assert sorted((str(p), p.stat().st_mtime_ns) for p in cache.rglob("*.log")) == before
+    if how:                                                   # the name is set a minute after a push that sent and cached everything
+        plain = {k: v for k, v in e.items() if k not in how}
+        assert push(dict(plain, RELIC5_GIT_EVERY="0")).returncode == 0
+        assert sorted(p.stem for p in (hub / "relic5/parts/m5/git").rglob("*.log")) == ["books", "widget", "wt-7", "wt-8"]
+        subprocess.run(["rm", "-rf", str(hub / "relic5")], check=True)
+        assert push(dict(e, RELIC5_GIT_EVERY="3600")).returncode == 0
+        assert sorted(p.stem for p in (hub / "relic5/parts/m5/git").rglob("*.log")) == ["widget", "wt-8"]
+
+
+def test_which_repo_a_folder_belongs_to(env, tmp_path):
+    """A clone under another name, a folder git cannot place, one that is gone, and a pattern that git's own words fit."""
+    import shutil
+    src, hub, e = env
+    root, fb, cache = tmp_path / "ghq", tmp_path / "fakebin", tmp_path / "gitcache"
+    org = root / "github.com/acme"
+    git = lambda *a: subprocess.run(["git", *map(str, a)], check=True, capture_output=True)
+    for n in ("widget", "gone", "lost"):
+        (org / n).mkdir(parents=True)
+        git("-C", org / n, "init", "-q")
+        git("-C", org / n, "-c", "user.name=N", "-c", "user.email=n@x", "commit", "-q", "--allow-empty", "-m", n)
+    for n, url in (("plain", "git@github.com:acme/books-private.git"), ("plain2", "https://github.com/acme/Private/"), ("plain3", "host:open.git")):
+        git("clone", "-q", org / "widget", org / n)
+        git("-C", org / n, "remote", "set-url", "origin", url)
+    git("clone", "-q", "--bare", org / "widget", tmp_path / "hidden-private.git")
+    git("-C", tmp_path / "hidden-private.git", "worktree", "add", "-q", org / "wt-9", "-b", "nine")
+    (org / "link").symlink_to(tmp_path / "hidden-private.git")
+    git("clone", "-q", org / "widget", tmp_path / "far-private")
+    git("-C", tmp_path / "far-private", "remote", "remove", "origin")
+    (org / "link2").symlink_to(tmp_path / "far-private")      # ghq lists links
+    git("clone", "-q", "--bare", org / "widget", tmp_path / "tale-private/.bare")
+    git("-C", tmp_path / "tale-private/.bare", "remote", "remove", "origin")
+    git("-C", tmp_path / "tale-private/.bare", "worktree", "add", "-q", org / "wt-10", "-b", "ten")
+    (fb / "ghq").write_text(f"#!/bin/sh\n[ \"$1\" = root ] && echo {root} && exit 0\nls -d {org}/*\n")
+    (fb / "ghq").chmod(0o755)
+    e = dict(e, RELIC5_GIT="1", RELIC5_GIT_CACHE=str(cache), RELIC5_GIT_EVERY="0", RELIC5_CONFIG="0")
+    def sent(**kw):
+        shutil.rmtree(hub / "relic5", ignore_errors=True)
+        r = push(dict(e, **kw))
+        assert r.returncode == 0, r.stderr
+        return sorted(p.stem for p in (hub / "relic5/parts/m5/git").rglob("*.log")), r.stderr
+    assert sent()[0] == ["gone", "lost", "plain3", "widget"]
+    shutil.rmtree(org / "gone")
+    shutil.rmtree(org / "lost/.git")
+    (org / "lost/.git").write_text("gitdir: /nowhere\n")
+    for every in ("3600", "0"):
+        got, err = sent(RELIC5_GIT_EVERY=every)
+        assert got == ["plain3", "widget"] and "lost stays home: git cannot say" in err
+    got, err = sent(RELIC5_GIT_SKIP="*git*")                  # git says .git for every ordinary repo: that is no name
+    assert got == ["plain3", "widget"] and "no repo here is called" in err
+    git("clone", "-q", "--bare", org / "widget", org / "books2.git")
+    git("-C", org / "books2.git", "remote", "remove", "origin")
+    git("-C", org / "books2.git", "worktree", "add", "-q", org / "wt-11", "-b", "eleven")
+    assert sent()[0] == ["books2.git", "plain3", "widget", "wt-11"]
+    assert sent(RELIC5_GIT_SKIP="books2")[0] == ["plain3", "widget"]
+    shutil.rmtree(org / "books2.git")
+    shutil.rmtree(org / "wt-11")
+    got, err = sent(RELIC5_GIT_SKIP="open")
+    assert got == ["widget"] and "no repo here" not in err
+
+
+def test_ways_a_private_log_could_go_under_another_name(env, tmp_path):
+    """Each folder below holds the commits of books-private; only `open` and what is its own may go."""
+    import shutil
+    src, hub, e = env
+    root, fb, cache, away = tmp_path / "ghq", tmp_path / "fakebin", tmp_path / "gitcache", tmp_path / "away"
+    org = root / "github.com/acme"
+    git = lambda *a: subprocess.run(["git", "-c", "user.name=N", "-c", "user.email=n@x", *map(str, a)], check=True, capture_output=True)
+    for p, msg in ((away / "books-private", "SECRET"), (org / "open", "fine")):
+        p.mkdir(parents=True)
+        git("-C", p, "init", "-q")
+        git("-C", p, "commit", "-q", "--allow-empty", "-m", msg)
+    books = away / "books-private"
+    git("clone", "-q", org / "open", org / "two-remotes")
+    git("-C", org / "two-remotes", "remote", "add", "old", books)
+    git("-C", org / "two-remotes", "fetch", "-q", "old")
+    git("clone", "-q", f"{books}/.git", org / "ends-in-git")
+    git("clone", "-q", books, org / "ends-in-slashes")
+    git("-C", org / "ends-in-slashes", "remote", "set-url", "origin", "host:acme/books-private//")
+    git("-C", books, "worktree", "add", "-q", away / "wt", "-b", "wt")
+    git("clone", "-q", away / "wt", org / "of-a-worktree")
+    (fb / "ghq").write_text(f"#!/bin/sh\n[ \"$1\" = root ] && echo {root} && exit 0\nls -d {org}/* {tmp_path}/root2/*/*/* 2>/dev/null\n")
+    (fb / "ghq").chmod(0o755)
+    e = dict(e, RELIC5_GIT="1", RELIC5_GIT_CACHE=str(cache), RELIC5_CONFIG="0")
+    def sent(every="0", **kw):
+        shutil.rmtree(hub / "relic5", ignore_errors=True)
+        r = push(dict(e, RELIC5_GIT_EVERY=every, **kw))
+        assert r.returncode == 0, r.stderr
+        logs = {p.stem: p.read_text() for p in (hub / "relic5/parts/m5/git").rglob("*.log")}
+        assert not [n for n, t in logs.items() if "SECRET" in t], sorted(logs)
+        return sorted(logs), r.stderr
+    everything = e | {"RELIC5_GIT_SEND_PRIVATE": "1", "RELIC5_GIT_EVERY": "0"}
+    assert push(everything).returncode == 0                   # known-bad: all of them do hold it, and are in the cache now
+    held = sorted(p.stem for p in (hub / "relic5/parts/m5/git").rglob("*.log") if "SECRET" in p.read_text())
+    assert held == ["ends-in-git", "ends-in-slashes", "of-a-worktree", "two-remotes"]
+    for every in ("3600", "0"):
+        assert sent(every)[0] == ["open"]
+        assert sent(every, GIT_DIR=str(org / "open/.git"))[0] == ["open"]
+    # the folder name used again inside the hour: what goes is the log of the repo that stands there now
+    shutil.rmtree(org / "ends-in-git")
+    git("clone", "-q", org / "open", org / "ends-in-git")
+    assert sent("3600")[0] == ["ends-in-git", "open"]
+    # a name that is a pattern takes no other log along
+    git("clone", "-q", org / "open", org / "of*")
+    assert sent("3600")[0] == ["ends-in-git", "of*", "open"]
+    # a second ghq root goes too
+    (tmp_path / "root2/github.com/acme").mkdir(parents=True)
+    git("clone", "-q", org / "open", tmp_path / "root2/github.com/acme/second")
+    assert "second" in sent("0")[0]
+    # a git that does not know the flag prints it back and says it went well
+    real = shutil.which("git")
+    (fb / "git").write_text(f"""#!/bin/sh
+for a; do [ "$a" = --path-format=absolute ] && printf '%s\\n.git\\n' "$a" && exit 0; done
+exec {real} "$@"
+""")
+    (fb / "git").chmod(0o755)
+    got, err = sent("3600")
+    assert got == [] and "git cannot say" in err
