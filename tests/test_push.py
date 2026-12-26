@@ -527,8 +527,9 @@ def test_a_mark_that_cannot_be_looked_for_refuses(env, tmp_path):
 
 
 @pytest.mark.parametrize("name", ["ROWS", "SESSIONS"])
-def test_a_list_that_is_away_for_a_moment_is_not_an_emptied_one(env, tmp_path, name):
-    """An editor may move the old file aside and write the new one: away when it is read, back right after."""
+def test_a_list_that_is_away_or_empty_for_a_moment_is_not_an_emptied_one(env, tmp_path, name):
+    """An editor may move the old file aside and write the new one (away when it is read, back right after) or write it
+    anew in place (empty right after the last check)."""
     import shutil
     import pyarrow as pa, pyarrow.parquet as pq
     src, hub, e = env
@@ -550,3 +551,11 @@ def test_a_list_that_is_away_for_a_moment_is_not_an_emptied_one(env, tmp_path, n
     assert pq.read_table(part).column("text").to_pylist() == ["keep"]
     assert push(e).returncode == 0                            # the next push is a good one again
     assert pq.read_table(part).column("text").to_pylist() == ["keep"]
+    n, fake = tmp_path / "calls", tmp_path / "fakebin/wc"      # the second wc is the last check before the lines are read
+    fake.write_text(f"#!/bin/sh\n{shutil.which('wc')} \"$@\"\necho x >>'{n}'\n[ \"$(grep -c x '{n}')\" = 2 ] && : >'{ex}'\nexit 0\n")
+    fake.chmod(0o755)
+    assert push(e).returncode == 0
+    assert ex.read_text() == ""                               # it really was emptied during the push
+    assert pq.read_table(part).column("text").to_pylist() == ["keep"]
+    r = push(e)                                               # and an empty file is still no emptied list
+    assert r.returncode == 2 and "empty or cannot be read" in r.stderr

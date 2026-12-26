@@ -80,10 +80,16 @@ can_look() {
 read_list() {
   can_look "$(dirname "$2")" "$1 file" || return 2
   [ -e "$2" ] || [ -L "$2" ] || return 3   # no list. A dead link is a list that cannot be read, not "no list"
+  # one read, everything below looks at that copy: the file may be written anew while we look
+  lc=$(mktemp) || { echo "refuse: no room for a copy of $2" >&2; return 2; }
+  [ -f "$2" ] && cat "$2" >"$lc" 2>/dev/null || { rm -f "$lc"; echo "refuse: $1 file $2 is empty or cannot be read (nothing to leave out = one comment line)" >&2; return 2; }
+  read_copy "$1" "$2" "$3" "$4"; lr=$?; rm -f "$lc"; return $lr
+}
+read_copy() {
   # 0 bytes is what a full disk leaves of a file: nothing listed = a file with one comment line
-  [ -r "$2" ] && [ -f "$2" ] && [ -s "$2" ] || { echo "refuse: $1 file $2 is empty or cannot be read (nothing to leave out = one comment line)" >&2; return 2; }
+  [ -s "$lc" ] || { echo "refuse: $1 file $2 is empty or cannot be read (nothing to leave out = one comment line)" >&2; return 2; }
   # read drops NUL bytes without a word, and a crash can leave a file full of them
-  [ "$(tr -d '\000' <"$2" | wc -c)" = "$(wc -c <"$2")" ] || { echo "refuse: NUL bytes in $2" >&2; return 2; }
+  [ "$(tr -d '\000' <"$lc" | wc -c)" = "$(wc -c <"$lc")" ] || { echo "refuse: NUL bytes in $2" >&2; return 2; }
   while IFS= read -r line || [ -n "$line" ]; do
     line=${line%"$CR"}   # Windows line ends; any other CR would hide the lines after a comment
     case "$line" in *"$CR"*) echo "refuse: a carriage return inside a line of $2" >&2; return 2;; esac
@@ -91,7 +97,7 @@ read_list() {
     [ -n "$line" ] || continue
     printf '%s' "$line" | grep -Eq "^$3\$" || { echo "refuse: bad line in $2 (want: $4)" >&2; return 2; }
     printf '%s\n' "$line"
-  done < "$2"
+  done < "$lc"
 }
 # 3 = no file when it was read: keep_mark goes by that, not by a second look (the file may be back by then)
 EXSEEN=0; EXCLUDE=$(read_list exclude-sessions "$EXFILE" "$UUID" "<session uuid>") || EXSEEN=$?
