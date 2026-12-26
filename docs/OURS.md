@@ -32,7 +32,7 @@ Also fixed (found while running it on `main`):
 - The CLI (`relic5 search`, `status`, ...) needed `~/.config/relic5/token` even against a loopback hub. A missing token
   file is now fine when `RELIC5_URL` is loopback; the hub's loopback door needs none.
 - `bin/relic5-push`: new `RELIC5_MEMORY=0` switch to skip copying `~/.claude*/projects/*/memory` notes (default is unchanged: on).
-- `bin/relic5-push`: two lists of what stays out of the hub, one per line: whole sessions (`exclude-sessions.txt`, a session uuid) and single messages (`exclude-rows.txt`, `<session uuid> <msgkey>`). A list that is there but unreadable, empty, full of NUL bytes or malformed, a row list that cannot be looked for, a listed message that no part holds, or a row list that was there at the last push and is gone, refuses the push (nothing to leave out any more = one comment line). The same text in another message has a key of its own: list each one.
+- `bin/relic5-push`: two lists of what stays out of the hub, one per line: whole sessions (`exclude-sessions.txt`, a session uuid) and single messages (`exclude-rows.txt`, `<session uuid> <msgkey>`). A list that is there but unreadable, empty, full of NUL bytes or malformed, a list that cannot be looked for or that was there at the last push and is gone, or a listed message that no part holds, refuses the push (nothing to leave out any more = one comment line). The same text in another message has a key of its own: list each one.
 
 Vectors on our GPU are issue #4: see "Meaning search (vectors) on the RTX 4060" below.
 

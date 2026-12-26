@@ -335,6 +335,8 @@ def test_excluded_rows_never_leave_the_machine(env, tmp_path):
     sess.write_text(a + "\n")
     assert push(dict(e, RELIC5_EXCLUDE_SESSIONS_FILE=str(sess))).returncode == 0
     assert got("text/2026-10.parquet") == ["other chat", "no key"]
+    sess.write_text("# nobody\n")                         # off the list again: emptied first, then the file may go
+    assert push(dict(e, RELIC5_EXCLUDE_SESSIONS_FILE=str(sess))).returncode == 0
     # the list is gone: refused, the row does not come back by itself
     ex.rename(tmp_path / "moved")
     r = push(e)
@@ -366,17 +368,19 @@ def test_excluded_rows_never_leave_the_machine(env, tmp_path):
     assert r.returncode == 1 and "cannot filter single rows" in r.stderr
 
 
-def test_a_row_list_that_cannot_be_trusted_sends_nothing(env, tmp_path):
+@pytest.mark.parametrize("name", ["ROWS", "SESSIONS"])
+def test_a_list_that_cannot_be_trusted_sends_nothing(env, tmp_path, name):
     """Each way in which a list is there but does not say what it should: refused at a FIRST push, no message on the hub."""
     import pyarrow as pa, pyarrow.parquet as pq
     src, hub, e = env
-    a, k = "11111111-2222-3333-4444-555555555555", "a1" * 16
+    a, b, k = "11111111-2222-3333-4444-555555555555", "99999999-8888-7777-6666-555555555555", "a1" * 16
+    var, listed = f"RELIC5_EXCLUDE_{name}_FILE", f"{a} {k}" if name == "ROWS" else a
     (src / "tools/2026-10.parquet").unlink()
-    pq.write_table(pa.table({"sid": [a, a], "msgkey": [k, "b2" * 16], "cat": ["x", "x"], "text": ["bad", "keep"]}), src / "text/2026-10.parquet")
+    pq.write_table(pa.table({"sid": [a, b], "msgkey": [k, "b2" * 16], "cat": ["x", "x"], "text": ["bad", "keep"]}), src / "text/2026-10.parquet")
     lists = tmp_path / "lists"
     lists.mkdir()
-    ex = lists / "rows.txt"
-    e = dict(e, HOME=str(tmp_path / "me"), RELIC5_CONFIG="0", RELIC5_SCAN=str(tmp_path / "scan"), RELIC5_EXCLUDE_ROWS_FILE=str(ex))
+    ex = lists / "list.txt"
+    e = dict(e, HOME=str(tmp_path / "me"), RELIC5_CONFIG="0", RELIC5_SCAN=str(tmp_path / "scan"), **{var: str(ex)})
     part = hub / "relic5/parts/m5/text/2026-10.parquet"
     def refused(why):
         r = push(e)
@@ -386,9 +390,9 @@ def test_a_row_list_that_cannot_be_trusted_sends_nothing(env, tmp_path):
     ex.unlink()
     ex.write_text("")
     refused("empty or cannot be read")
-    ex.write_bytes(f"# old line ends\r{a} {k}\r".encode())
+    ex.write_bytes(f"# old line ends\r{listed}\r".encode())
     refused("carriage return")
-    ex.write_text(f"{a} {k}\n")
+    ex.write_text(listed + "\n")
     ex.write_bytes(b"\0" * 70)                             # what a crash can leave: the right size, all zeros
     refused("NUL bytes")
     ex.write_bytes(b"# mine\n" + b"\0" * 70)
@@ -397,19 +401,19 @@ def test_a_row_list_that_cannot_be_trusted_sends_nothing(env, tmp_path):
     away = tmp_path / "away"
     (tmp_path / "deadlink").symlink_to(tmp_path / "nowhere")
     away.write_text("a file")
-    here = e["RELIC5_EXCLUDE_ROWS_FILE"]
-    for where in (tmp_path / "deadlink/rows.txt", tmp_path / "deadlink/deeper/rows.txt", away / "rows.txt"):
-        e["RELIC5_EXCLUDE_ROWS_FILE"] = str(where)
+    here = e[var]
+    for where in (tmp_path / "deadlink/list.txt", tmp_path / "deadlink/deeper/list.txt", away / "list.txt"):
+        e[var] = str(where)
         refused("cannot look into")
-    e["RELIC5_EXCLUDE_ROWS_FILE"] = here
-    ex.write_text(f"{a} {k}\n")
+    e[var] = here
+    ex.write_text(listed + "\n")
     if os.geteuid() != 0:
         lists.chmod(0o600)
         refused("cannot look into")
         (lists / "sub").mkdir() if os.access(lists, os.X_OK) else None
-        e["RELIC5_EXCLUDE_ROWS_FILE"] = str(lists / "sub/rows.txt")
+        e[var] = str(lists / "sub/list.txt")
         refused("cannot look into")                          # closed further up
-        e["RELIC5_EXCLUDE_ROWS_FILE"] = here
+        e[var] = here
         lists.chmod(0o700)
     assert push(e).returncode == 0 and pq.read_table(part).column("text").to_pylist() == ["keep"]
     # the list emptied, then only a dry run, then the list gone: still refused
@@ -467,3 +471,91 @@ def test_a_part_replaced_between_the_two_reads(env, tmp_path):
     assert r.returncode == 0, r.stderr
     assert not new.exists()                                   # it really was replaced in between
     assert pq.read_table(hub / "relic5/parts/m5/text/2026-10.parquet").column("text").to_pylist() == ["keep"]
+
+
+def test_a_listed_message_with_a_new_key_in_a_replaced_part_refuses(env, tmp_path):
+    """Found in the first look, under another key in the read that is written: that is not found, so nothing is sent."""
+    import sys
+    import pyarrow as pa, pyarrow.parquet as pq
+    src, hub, e = env
+    a, k, k2 = "11111111-2222-3333-4444-555555555555", "a1" * 16, "b2" * 16
+    (src / "tools/2026-10.parquet").unlink()
+    new, ex, site = tmp_path / "new.parquet", tmp_path / "rows.txt", tmp_path / "site"
+    for key, to in ((k, src / "text/2026-10.parquet"), (k2, new)):
+        pq.write_table(pa.table({"sid": [a], "msgkey": [key], "cat": ["x"], "text": ["bad"]}), to)
+    ex.write_text(f"{a} {k}\n")
+    site.mkdir()
+    (site / "sitecustomize.py").write_text(
+        "import os, pyarrow.parquet as pq\n"
+        "real = pq.read_table\n"
+        "def read_table(p, *a, **kw):\n"
+        "    t = real(p, *a, **kw)\n"
+        f"    if kw.get('columns') and os.path.exists({str(new)!r}): os.replace({str(new)!r}, p)\n"
+        "    return t\n"
+        "pq.read_table = read_table\n")
+    r = push(dict(e, HOME=str(tmp_path / "me"), RELIC5_CONFIG="0", RELIC5_SCAN=str(tmp_path / "scan"), RELIC5_EXCLUDE_ROWS_FILE=str(ex),
+                  PYTHONPATH=str(site), RELIC5_PY=os.environ.get("RELIC5_PY", sys.executable)))
+    assert not new.exists() and r.returncode == 1 and "1 of 1 listed rows are in no part" in r.stderr, r.stderr
+    assert not (hub / "relic5/parts/m5/text/2026-10.parquet").exists()
+
+
+def test_a_part_without_rows_is_no_trouble_for_a_row_list(env, tmp_path):
+    import pyarrow as pa, pyarrow.parquet as pq
+    src, hub, e = env
+    a, k = "11111111-2222-3333-4444-555555555555", "a1" * 16
+    t = pa.table({"sid": [a], "msgkey": [k], "cat": ["x"], "text": ["bad"]})
+    pq.write_table(t, src / "text/2026-10.parquet")
+    pq.write_table(t.slice(0, 0), src / "tools/2026-10.parquet")
+    ex = tmp_path / "rows.txt"
+    ex.write_text(f"{a} {k}\n")
+    r = push(dict(e, HOME=str(tmp_path / "me"), RELIC5_CONFIG="0", RELIC5_SCAN=str(tmp_path / "scan"), RELIC5_EXCLUDE_ROWS_FILE=str(ex)))
+    assert r.returncode == 0, r.stderr
+    assert pq.read_table(hub / "relic5/parts/m5/tools/2026-10.parquet").num_rows == 0
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root enters every folder")
+def test_a_mark_that_cannot_be_looked_for_refuses(env, tmp_path):
+    """The list gone and the stage folder closed: "no mark" would be a guess."""
+    src, hub, e = env
+    shut = tmp_path / "shut"
+    (shut / "stage").mkdir(parents=True)
+    shut.chmod(0)
+    r = push(dict(e, RELIC5_PRIVATE_STAGE=str(shut / "stage")))
+    shut.chmod(0o700)
+    assert r.returncode == 2 and "cannot look into" in r.stderr
+    assert not (hub / "relic5/parts/m5/text/2026-10.parquet").exists()
+
+
+@pytest.mark.parametrize("name", ["ROWS", "SESSIONS"])
+def test_a_list_that_is_away_or_empty_for_a_moment_is_not_an_emptied_one(env, tmp_path, name):
+    """An editor may move the old file aside and write the new one (away when it is read, back right after) or write it
+    anew in place (empty right after the last check)."""
+    import shutil
+    import pyarrow as pa, pyarrow.parquet as pq
+    src, hub, e = env
+    a, b, k = "11111111-2222-3333-4444-555555555555", "99999999-8888-7777-6666-555555555555", "a1" * 16
+    (src / "tools/2026-10.parquet").unlink()
+    pq.write_table(pa.table({"sid": [a, b], "msgkey": [k, "b2" * 16], "cat": ["x", "x"], "text": ["bad", "keep"]}), src / "text/2026-10.parquet")
+    ex, aside = tmp_path / "list.txt", tmp_path / "aside"
+    ex.write_text((f"{a} {k}" if name == "ROWS" else a) + "\n")
+    e = dict(e, HOME=str(tmp_path / "me"), RELIC5_CONFIG="0", RELIC5_SCAN=str(tmp_path / "scan"), **{f"RELIC5_EXCLUDE_{name}_FILE": str(ex)})
+    part = hub / "relic5/parts/m5/text/2026-10.parquet"
+    assert push(e).returncode == 0
+    ex.rename(aside)
+    fake = tmp_path / "fakebin/tr"                           # the first tool that runs after both lists were read
+    fake.write_text(f"#!/bin/sh\n[ \"$1\" = ' \\n' ] && mv '{aside}' '{ex}' 2>/dev/null\nexec {shutil.which('tr')} \"$@\"\n")
+    fake.chmod(0o755)
+    r = push(e)
+    assert ex.exists() and not aside.exists()                 # it really came back during the push
+    assert r.returncode == 2 and "is gone" in r.stderr, r.stderr
+    assert pq.read_table(part).column("text").to_pylist() == ["keep"]
+    assert push(e).returncode == 0                            # the next push is a good one again
+    assert pq.read_table(part).column("text").to_pylist() == ["keep"]
+    n, fake = tmp_path / "calls", tmp_path / "fakebin/wc"      # the second wc is the last check before the lines are read
+    fake.write_text(f"#!/bin/sh\n{shutil.which('wc')} \"$@\"\necho x >>'{n}'\n[ \"$(grep -c x '{n}')\" = 2 ] && : >'{ex}'\nexit 0\n")
+    fake.chmod(0o755)
+    assert push(e).returncode == 0
+    assert ex.read_text() == ""                               # it really was emptied during the push
+    assert pq.read_table(part).column("text").to_pylist() == ["keep"]
+    r = push(e)                                               # and an empty file is still no emptied list
+    assert r.returncode == 2 and "empty or cannot be read" in r.stderr
