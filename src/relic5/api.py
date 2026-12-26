@@ -580,7 +580,7 @@ def make_app(root: str, tokens: "Tokens | dict[str, str]", doors: "Doors | None"
 
     @app.get("/")
     def ui() -> HTMLResponse:
-        return HTMLResponse(open(WEB, encoding="utf-8").read())
+        return HTMLResponse(open(WEB, encoding="utf-8").read(), headers={"x-frame-options": "DENY"})
 
     ASSETS = os.path.join(os.path.dirname(WEB), "assets")
     TYPES = {".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".woff2": "font/woff2"}

@@ -56,12 +56,32 @@ def test_studio_reads_the_shapes_it_expects(client):
     assert client.post("/arra/api/learn", json={"pattern": "x"}, headers=H).status_code == 403   # read-only
 
 
-def test_studio_origin_is_let_in_and_others_are_not(client):
+@pytest.mark.parametrize("setting", [None, "", " , ", "*", "https://*.buildwithoracle.com"])
+def test_without_a_named_origin_no_other_page_may_read(client, monkeypatch, setting):
+    monkeypatch.delenv("RELIC5_ARRA_ORIGINS", raising=False)
+    if setting is not None:
+        monkeypatch.setenv("RELIC5_ARRA_ORIGINS", setting)
+    for origin in (STUDIO, "https://feed.buildwithoracle.com", "http://localhost:3000", "http://127.0.0.1", "null", "https://evil.example"):
+        assert client.options("/arra/api/feed", headers={"Origin": origin, "Access-Control-Request-Method": "GET"}).status_code == 403, origin
+        r = client.get("/arra/api/feed", headers=H | {"Origin": origin})
+        assert r.status_code == 200 and not [h for h in r.headers if h.startswith("access-control")], origin
+    assert client.get("/", headers=H).headers["x-frame-options"] == "DENY"
+
+
+def test_local_pages_read_only_when_the_setting_says_local(client, monkeypatch):
+    monkeypatch.setenv("RELIC5_ARRA_ORIGINS", f"{STUDIO}, local")
+    for origin, ok in ((STUDIO, 1), ("http://localhost:3000", 1), ("http://127.0.0.1", 1), ("http://localhost:3000.evil.example", 0),
+                       ("https://feed.buildwithoracle.com", 0)):
+        assert ("access-control-allow-origin" in client.get("/arra/api/stats", headers=H | {"Origin": origin}).headers) == bool(ok), origin
+
+
+def test_studio_origin_is_let_in_and_others_are_not(client, monkeypatch):
+    monkeypatch.setenv("RELIC5_ARRA_ORIGINS", f"{STUDIO} https://feed.buildwithoracle.com")
     pre = client.options("/arra/api/stats", headers={"Origin": STUDIO, "Access-Control-Request-Method": "GET"})
     assert pre.status_code == 204 and pre.headers["access-control-allow-origin"] == STUDIO
     assert pre.headers["access-control-allow-private-network"] == "true"
     feed = client.options("/arra/api/list", headers={"Origin": "https://feed.buildwithoracle.com", "Access-Control-Request-Method": "GET"})
-    assert feed.status_code == 204                                          # the other ui-oracle apps share the picker
+    assert feed.status_code == 204                                          # a second one, named too
     assert client.options("/arra/api/list", headers={"Origin": "https://evil.buildwithoracle.com.example"}).status_code == 403
     r = client.get("/arra/api/stats", headers=H | {"Origin": STUDIO})
     assert r.headers["access-control-allow-origin"] == STUDIO

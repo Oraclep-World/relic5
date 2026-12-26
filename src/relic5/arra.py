@@ -14,10 +14,10 @@ principle | learning | retro, with concepts. This router answers that API under 
   /graph        the same sample, each document linked to its two nearest neighbours by cosine
   /similar      nearest neighbours of a document's own vector
 
-Open it as studio.buildwithoracle.com/?host=https://<hub>.<tailnet>.ts.net/arra (tailscale serve, HTTPS on the
+Name the page in RELIC5_ARRA_ORIGINS (none may read by default), then open it as studio.buildwithoracle.com/?host=https://<hub>.<tailnet>.ts.net/arra (tailscale serve, HTTPS on the
 tailnet). Writes (learn, settings, login) answer read-only: relic5 is a record, not a notebook.
 """
-import random, re, threading, time
+import os, random, re, threading, time
 from collections import Counter
 from typing import Any
 
@@ -26,18 +26,18 @@ from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
 from .types_ import Json
 
-# Every ui-oracle app shares the ?host= picker (feed, vector, canvas, forum ... read the same /api), so all of them may read.
-APPS = ("studio", "feed", "app", "canvas", "forum", "indexer", "local", "pulse", "schedule", "vector", "vector-playground")
-ORIGINS = tuple(f"https://{a}.buildwithoracle.com" for a in APPS)
-LOCAL_ORIGIN = re.compile(r"^http://(localhost|127\.0\.0\.1)(:\d+)?$")   # Studio's own dev server
+LOCAL_ORIGIN = re.compile(r"http://(localhost|127\.0\.0\.1)(:\d+)?")   # Studio's own dev server
 SAMPLE = 3000
 GRAPH = 300
 _RETRO = re.compile(r"\b(retro|retrospective|/rrr)\b", re.I)
 
 
 def cors(origin: str | None) -> dict[str, str]:
-    """The headers that let Studio's page (another origin, public HTTPS) read the hub on the tailnet."""
-    if not origin or not (origin in ORIGINS or LOCAL_ORIGIN.match(origin)):
+    """The headers that let a page of another origin (Studio, public HTTPS) read the hub. RELIC5_ARRA_ORIGINS names them,
+    whole origins with a blank or a comma between, e.g. https://studio.buildwithoracle.com; the word "local" stands for a
+    page on any port of this machine. Not set or empty: no other origin may read."""
+    allowed = re.split(r"[\s,]+", os.environ.get("RELIC5_ARRA_ORIGINS", ""))
+    if not origin or not (origin in allowed or "local" in allowed and LOCAL_ORIGIN.fullmatch(origin)):
         return {}
     return {"Access-Control-Allow-Origin": origin, "Vary": "Origin", "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
             "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Allow-Private-Network": "true",
