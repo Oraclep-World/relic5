@@ -31,6 +31,7 @@ Also fixed (found while running it on `main`):
   serves on the loopback door only.
 - The CLI (`relic5 search`, `status`, ...) needed `~/.config/relic5/token` even against a loopback hub. A missing token
   file is now fine when `RELIC5_URL` is loopback; the hub's loopback door needs none.
+- `bin/relic5-auto`: reads `~/.config/relic5/scan-roots.txt` when it is there: more folders with transcripts beside the home, one path per line. A folder without a transcript fails the scan step. No file: the scan runs as before.
 - `bin/relic5-push`: new `RELIC5_MEMORY=0` switch to skip copying `~/.claude*/projects/*/memory` notes (default is unchanged: on).
 
 Vectors on our GPU are issue #4: see "Meaning search (vectors) on the RTX 4060" below.

@@ -27,7 +27,26 @@ step() {   # name, command...
 }
 echo "$(ts) relic5-auto start (private team: $RELIC5_PRIVATE_TEAM)"
 SCANLOG="$HOME/relic5/logs/auto-scan.log"   # keep the scan's own words: a silent rc=101 at 08:30 6 Dec had no cause on record
-step scan sh -c 'relic-scan run </dev/null >"$1" 2>&1' scan "$SCANLOG" || { echo "scan failed: stop"; tail -20 "$SCANLOG"; exit 1; }
+# ~/.config/relic5/scan-roots.txt: more folders with transcripts beside $HOME, one full path per line, # = comment; no file = none.
+# relic-scan says nothing about a root that is not there, and a chat whose file is gone falls off the session list: so a root
+# without a transcript, or a list that cannot be read, fails the scan.
+scan() (
+  exec >"$SCANLOG" 2>&1 </dev/null
+  list="$HOME/.config/relic5/scan-roots.txt"; set --
+  if [ -e "$list" ] || [ -L "$list" ]; then
+    roots=$(cat "$list") || exit 1
+    while IFS= read -r r; do
+      case $r in ''|'#'*) continue ;; esac
+      [ -n "$(find "$r/" -name '*.jsonl' -print -quit)" ] || { echo "no transcripts under $r"; exit 1; }
+      set -- "$@" --root "$r"
+    done <<EOF
+$roots
+EOF
+    [ $# -eq 0 ] || set -- --root "$HOME" "$@"
+  fi
+  relic-scan run "$@"
+)
+step scan scan || { echo "scan failed: stop"; tail -20 "$SCANLOG"; exit 1; }
 step extract relic-extract run </dev/null || { echo "extract failed: stop"; exit 1; }
 step push "$APP/bin/relic5-push" || { echo "push failed: stop (nothing indexed)"; exit 1; }
 step index relic5 index --wait
