@@ -3,7 +3,8 @@
 # "ศูนย์ค้นแชตเก่าอัปเดตเองทุก 30 นาที"). The steps of `relic5 import`, run one by one so each failure counts:
 #   lock -> relic-scan run -> relic-extract run -> relic5-push (private team filtered out) -> relic5 index --wait
 #   -> relic5 embed with RELIC5_BATCH=16 (relic5#7: batch 64 fills the 8 GB card and crawls).
-# Hook before the push: if RELIC5_BEFORE_PUSH is the full path of an executable, it runs after extract; any exit but 0 stops the run.
+# Hook before the push: if RELIC5_BEFORE_PUSH is the full path of an executable, it runs after extract. The run goes on only
+# when it ends with 0 and has written the word go into the file named by RELIC5_BEFORE_PUSH_GO.
 # Exit: 0 all steps ok · 75 another run holds the lock (nothing done) · else the number of failed steps.
 # The private team is read at run time from RELIC5_PRIVATE_TEAM (default: tinky-oracle/teams/private.yaml);
 # relic5-push refuses when it cannot be read, so private rows never go out because a file went missing.
@@ -32,7 +33,11 @@ step scan sh -c 'relic-scan run </dev/null >"$1" 2>&1' scan "$SCANLOG" || { echo
 step extract relic-extract run </dev/null || { echo "extract failed: stop"; exit 1; }
 if [ -n "${RELIC5_BEFORE_PUSH:-}" ]; then
   case $RELIC5_BEFORE_PUSH in /*) ;; *) echo "before-push failed: stop (nothing pushed): RELIC5_BEFORE_PUSH is not a full path"; exit 1;; esac   # a bare word could be a shell word like true
-  step before-push "$RELIC5_BEFORE_PUSH" </dev/null || { echo "before-push failed: stop (nothing pushed)"; exit 1; }
+  # sh runs an empty or cut-off file as a script that ends with 0, so the hook also has to write "go" into this file, as its last act
+  GO=$(mktemp) || { echo "before-push failed: stop (nothing pushed): no file for its answer"; exit 1; }
+  export RELIC5_BEFORE_PUSH_GO="$GO"
+  step before-push "$RELIC5_BEFORE_PUSH" </dev/null && [ "$(cat "$GO")" = go ]; r=$?; rm -f "$GO"
+  [ "$r" -eq 0 ] || { echo "before-push failed: stop (nothing pushed)"; exit 1; }
 fi
 step push "$APP/bin/relic5-push" || { echo "push failed: stop (nothing indexed)"; exit 1; }
 step index relic5 index --wait

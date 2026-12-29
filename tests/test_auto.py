@@ -40,8 +40,11 @@ def run(env, hook=None):
     return r, log.read_text().split()
 
 
+GO = 'echo go >"$RELIC5_BEFORE_PUSH_GO"\n'
+
+
 def hook(path, end="exit 0"):
-    return stand_in(path, 'echo before-push >>"$STEPS_LOG"\n' + end)
+    return stand_in(path, 'echo before-push >>"$STEPS_LOG"\n' + GO + end)
 
 
 @pytest.mark.parametrize("value", [None, ""], ids=["not-set", "empty"])
@@ -84,3 +87,24 @@ def test_hook_must_be_a_full_path(env, value):
     assert r.returncode == 1, r.stdout + r.stderr
     assert "before-push failed: stop (nothing pushed)" in r.stdout
     assert steps == ["scan", "extract"]
+
+
+@pytest.mark.parametrize("body", ["", "\n", "# only a comment\n", "#!/bin/sh\n", "#!/usr/bin/python3\n", "#!/bin/sh\nexit 0\n",
+                                  "#!/bin/sh\necho no >\"$RELIC5_BEFORE_PUSH_GO\"\n"],
+                         ids=["empty", "line-end", "comment", "cut-sh", "cut-python", "says-nothing", "says-no"])
+def test_hook_that_does_not_say_go_stops(env, body):
+    path = env[0] / "hook"
+    path.write_text(body)
+    path.chmod(0o755)
+    r, steps = run(env, path)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "before-push failed: stop (nothing pushed)" in r.stdout
+    assert steps == ["scan", "extract"]
+
+
+def test_answer_file_is_gone_afterwards(env):
+    tmp = env[0] / "tmp"
+    tmp.mkdir()
+    r, steps = run((*env[:3], dict(env[3], TMPDIR=str(tmp))), hook(env[0] / "hook"))
+    assert r.returncode == 0 and "push" in steps
+    assert list(tmp.iterdir()) == []
