@@ -76,3 +76,11 @@ def test_hook_that_cannot_run_stops(env, kind):
     assert r.returncode == 1, r.stdout + r.stderr
     assert "before-push failed: stop (nothing pushed)" in r.stdout
     assert steps == ["scan", "extract"]
+
+
+@pytest.mark.parametrize("value", ["true", "ts", "bin/hook"])
+def test_hook_must_be_a_full_path(env, value):
+    r, steps = run(env, value)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "before-push failed: stop (nothing pushed)" in r.stdout
+    assert steps == ["scan", "extract"]

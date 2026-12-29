@@ -3,7 +3,7 @@
 # "ศูนย์ค้นแชตเก่าอัปเดตเองทุก 30 นาที"). The steps of `relic5 import`, run one by one so each failure counts:
 #   lock -> relic-scan run -> relic-extract run -> relic5-push (private team filtered out) -> relic5 index --wait
 #   -> relic5 embed with RELIC5_BATCH=16 (relic5#7: batch 64 fills the 8 GB card and crawls).
-# Hook before the push: if RELIC5_BEFORE_PUSH names an executable, it runs after extract; any exit but 0 stops the run.
+# Hook before the push: if RELIC5_BEFORE_PUSH is the full path of an executable, it runs after extract; any exit but 0 stops the run.
 # Exit: 0 all steps ok · 75 another run holds the lock (nothing done) · else the number of failed steps.
 # The private team is read at run time from RELIC5_PRIVATE_TEAM (default: tinky-oracle/teams/private.yaml);
 # relic5-push refuses when it cannot be read, so private rows never go out because a file went missing.
@@ -31,6 +31,7 @@ SCANLOG="$HOME/relic5/logs/auto-scan.log"   # keep the scan's own words: a silen
 step scan sh -c 'relic-scan run </dev/null >"$1" 2>&1' scan "$SCANLOG" || { echo "scan failed: stop"; tail -20 "$SCANLOG"; exit 1; }
 step extract relic-extract run </dev/null || { echo "extract failed: stop"; exit 1; }
 if [ -n "${RELIC5_BEFORE_PUSH:-}" ]; then
+  case $RELIC5_BEFORE_PUSH in /*) ;; *) echo "before-push failed: stop (nothing pushed): RELIC5_BEFORE_PUSH is not a full path"; exit 1;; esac   # a bare word could be a shell word like true
   step before-push "$RELIC5_BEFORE_PUSH" </dev/null || { echo "before-push failed: stop (nothing pushed)"; exit 1; }
 fi
 step push "$APP/bin/relic5-push" || { echo "push failed: stop (nothing indexed)"; exit 1; }
