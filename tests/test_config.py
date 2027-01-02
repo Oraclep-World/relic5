@@ -209,35 +209,35 @@ def test_private_repos_leave_current_and_history(root, monkeypatch, tmp_path):
     history. With the team named, its rows leave the table (current and history), the served config search, and do
     not come back from a build run without the setting (the hub service's own index)."""
     import pyarrow.parquet as pq
-    priv = "# mobi-oracle\n\n## Phones house\n\nPleam's zebrafinch personal phones"
-    put(root, "m5", "beta", "ghq/github.com/Org/mobi-oracle/CLAUDE.md", priv)
+    priv = "# acme-oracle\n\n## A private repo\n\na zebrafinch of its own"
+    put(root, "m5", "beta", "ghq/github.com/Org/acme-oracle/CLAUDE.md", priv)
     put(root, "m5", "beta", "ghq/github.com/Org/tinky-oracle/CLAUDE.md", "# tinky\n\n## Rules\n\nshared zebrafinch rule")
     monkeypatch.delenv("RELIC5_PRIVATE", raising=False)
     monkeypatch.delenv("RELIC5_PRIVATE_TEAM", raising=False)
     con = duckdb.connect()
     Parts(root).index(con, log=lambda s: None)
     fts.build(root, con, log=lambda s: None)
-    unlist(root, "m5", "beta", "ghq/github.com/Org/mobi-oracle/CLAUDE.md")     # the push stops sending it: history only
-    os.rename(os.path.join(root, "parts/m5/config/beta/ghq/github.com/Org/mobi-oracle"), str(tmp_path / "moved"))
+    unlist(root, "m5", "beta", "ghq/github.com/Org/acme-oracle/CLAUDE.md")     # the push stops sending it: history only
+    os.rename(os.path.join(root, "parts/m5/config/beta/ghq/github.com/Org/acme-oracle"), str(tmp_path / "moved"))
     fts.build(root, con, log=lambda s: None)
     p = os.path.join(root, "index", *config.TABLE)
-    old = [r for r in pq.read_table(p).to_pylist() if "mobi-oracle" in r["scope"]]
+    old = [r for r in pq.read_table(p).to_pylist() if "acme-oracle" in r["scope"]]
     assert old and not any(r["current"] for r in old)                           # known-bad: still there as history
-    assert [h for h in Relic5(root, duckdb.connect()).search("zebrafinch", with_="config")["hits"] if "mobi-oracle" in h["session_uuid"]]
+    assert [h for h in Relic5(root, duckdb.connect()).search("zebrafinch", with_="config")["hits"] if "acme-oracle" in h["session_uuid"]]
     team = tmp_path / "private.yaml"
-    team.write_text("name: private\nmembers: [mobi, newhouse]\n")
+    team.write_text("name: private\nmembers: [acme, zeta]\n")
     monkeypatch.setenv("RELIC5_PRIVATE_TEAM", str(team))
     assert "config_history" in fts.build(root, con, log=lambda s: None)        # the team is part of the sig: rebuilt
     rows = pq.read_table(p).to_pylist()
-    assert not [r for r in rows if "mobi-oracle" in r["scope"]] and [r for r in rows if "tinky-oracle" in r["scope"]]
+    assert not [r for r in rows if "acme-oracle" in r["scope"]] and [r for r in rows if "tinky-oracle" in r["scope"]]
     hits = Relic5(root, duckdb.connect()).search("zebrafinch", with_="config")["hits"]
-    assert hits and not [h for h in hits if "mobi-oracle" in h["session_uuid"]]
+    assert hits and not [h for h in hits if "acme-oracle" in h["session_uuid"]]
     # pushed again by mistake: a build WITHOUT the setting still filters with the list it kept
-    os.rename(str(tmp_path / "moved"), os.path.join(root, "parts/m5/config/beta/ghq/github.com/Org/mobi-oracle"))
-    put(root, "m5", "beta", "ghq/github.com/Org/mobi-oracle/CLAUDE.md", priv)
+    os.rename(str(tmp_path / "moved"), os.path.join(root, "parts/m5/config/beta/ghq/github.com/Org/acme-oracle"))
+    put(root, "m5", "beta", "ghq/github.com/Org/acme-oracle/CLAUDE.md", priv)
     monkeypatch.delenv("RELIC5_PRIVATE_TEAM")
     fts.build(root, con, log=lambda s: None)
-    assert not [r for r in pq.read_table(p).to_pylist() if "mobi-oracle" in r["scope"]]
+    assert not [r for r in pq.read_table(p).to_pylist() if "acme-oracle" in r["scope"]]
     # fail closed: a team file named but unreadable, or with no members, refuses the build
     import pytest
     monkeypatch.setenv("RELIC5_PRIVATE_TEAM", str(tmp_path / "gone.yaml"))

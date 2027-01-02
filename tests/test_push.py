@@ -214,24 +214,24 @@ def test_private_team_never_leaves_the_machine(env, tmp_path):
     """relic5#9: rows, memory notes and git logs of a private team's repos are filtered out before they are sent."""
     import pyarrow as pa, pyarrow.parquet as pq
     src, hub, e = env
-    pq.write_table(pa.table({"sid": ["a", "b", "c"], "cat": ["oraclep-world-mobi-oracle", "oraclep-world-tinky-oracle", None],
+    pq.write_table(pa.table({"sid": ["a", "b", "c"], "cat": ["oraclep-world-acme-oracle", "oraclep-world-tinky-oracle", None],
                              "text": ["SECRET", "ok", "ok2"]}), src / "text/2026-10.parquet")
     (src / "tools/2026-10.parquet").unlink()
     home = tmp_path / "me"
-    for proj, text in (("-home-x-Oraclep-World-mobi-oracle", "SECRET"), ("-home-x-Oraclep-World-tinky-oracle", "fine")):
+    for proj, text in (("-home-x-Oraclep-World-acme-oracle", "SECRET"), ("-home-x-Oraclep-World-tinky-oracle", "fine")):
         d = home / ".claude/projects" / proj / "memory"
         d.mkdir(parents=True)
         (d / "note.md").write_text(text)
     team = tmp_path / "private.yaml"
-    team.write_text("name: private\nmembers: [mobi, newhouse]\n")
+    team.write_text("name: private\nmembers: [acme, zeta]\n")
     e = dict(e, HOME=str(home), RELIC5_PRIVATE_TEAM=str(team), RELIC5_CONFIG="0", RELIC5_SCAN=str(tmp_path / "noscan"))
     r = push(e)
     assert r.returncode == 0, r.stderr
-    assert "private: mobi-oracle newhouse-oracle (rows dropped this push: 1)" in r.stdout
+    assert "private: acme-oracle zeta-oracle (rows dropped this push: 1)" in r.stdout
     base = hub / "relic5/parts/m5"
     assert pq.read_table(base / "text/2026-10.parquet").column("text").to_pylist() == ["ok", "ok2"]
     assert (base / "memory/claude/-home-x-Oraclep-World-tinky-oracle/memory/note.md").exists()
-    assert not list((base / "memory").rglob("*mobi-oracle*"))
+    assert not list((base / "memory").rglob("*acme-oracle*"))
     # a named team file that cannot be read refuses the whole push (fail closed)
     assert push(dict(e, RELIC5_PRIVATE_TEAM=str(tmp_path / "gone.yaml"))).returncode == 2
     team.write_text("name: private\n")
@@ -243,15 +243,15 @@ def test_member_added_later_is_refiltered(env, tmp_path):
     (the stage cache keyed only on the source's size + mtime, so those months went out unfiltered)."""
     import pyarrow as pa, pyarrow.parquet as pq
     src, hub, e = env
-    pq.write_table(pa.table({"sid": ["a", "b"], "cat": ["oraclep-world-mobi-oracle", "oraclep-world-tinky-oracle"],
+    pq.write_table(pa.table({"sid": ["a", "b"], "cat": ["oraclep-world-acme-oracle", "oraclep-world-tinky-oracle"],
                              "text": ["SECRET", "ok"]}), src / "text/2026-10.parquet")
     (src / "tools/2026-10.parquet").unlink()
     team = tmp_path / "private.yaml"
-    team.write_text("members: [newhouse]\n")
+    team.write_text("members: [zeta]\n")
     e = dict(e, HOME=str(tmp_path / "me"), RELIC5_PRIVATE_TEAM=str(team), RELIC5_CONFIG="0",
              RELIC5_SCAN=str(tmp_path / "noscan"), RELIC5_PRIVATE_STAGE=str(tmp_path / "stage"))
     assert push(e).returncode == 0
-    team.write_text("members: [mobi, newhouse]\n")
+    team.write_text("members: [acme, zeta]\n")
     assert push(e).returncode == 0
     assert pq.read_table(hub / "relic5/parts/m5/text/2026-10.parquet").column("text").to_pylist() == ["ok"]
 

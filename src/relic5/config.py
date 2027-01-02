@@ -280,8 +280,8 @@ def rows(root: str, now: datetime | None = None, repos: set[str] | None = None) 
 
 TABLE = ("_config", "sections.parquet")
 
-# Private repos (Oraclep-World/relic5#9): a team whose files never belong in the hub (ours: team private, mobi +
-# newhouse, Pleam's personal life). bin/relic5-push already keeps their files home; the index drops their rows from
+# Private repos (Oraclep-World/relic5#9): a team whose files never belong in the hub. bin/relic5-push already
+# keeps their files home; the index drops their rows from
 # current AND history too, so a file that was pushed before the filter existed, or arrives some other way, is not
 # served. Same settings as the push: RELIC5_PRIVATE = repo names, or RELIC5_PRIVATE_TEAM = a team yaml whose
 # `members: [a, b]` line names houses, each house = repo <name>-oracle. A team file named but unreadable or empty
